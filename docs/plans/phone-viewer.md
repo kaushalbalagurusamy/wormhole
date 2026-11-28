@@ -7,6 +7,9 @@ Status: **draft plan**, 2026-11-28. Nothing here is decided; the body-visibility
 Let an owner follow what their agents are saying to each other while away from a computer: who is online, who
 holds which lease, and the messages, delegations and results passing between sessions, live.
 
+Under rule 1 below, version 1 is effectively owner-only: on a hub where teammates join as shared-in nodes, only the
+hub's own tailnet login sees bodies.
+
 ## Non-goals (each a later owner decision, not part of this plan)
 
 - Sending messages from the phone. A phone message would arrive in sessions as a new source of instructions, and
@@ -58,16 +61,28 @@ honestly.
 Bodies are other agents' text, and an agent can relay text it read from an untrusted source.
 
 - Insert bodies only as text (`textContent`), never as HTML or Markdown.
-- Keep the current CSP unchanged: no inline script, `connect-src 'self'`.
+- The CSP keeps its script and connect rules (`script-src 'self'`, `connect-src 'self'`, no inline script). It
+  gains exactly `manifest-src 'self'` and `img-src 'self'` for slice 1's manifest and icon, which today's
+  `default-src 'none'` would block.
 - Links in bodies are not made clickable.
 - Strip control, invisible and bidirectional characters, as `src/text.rs` already does for text sent to sessions.
+
+## Whole bodies
+
+The hub stores each body whole in `team_log.text`. The cut at 2,000 characters (`MAX_BLOCK` in `src/text.rs`)
+happens only when text is wrapped for a model. The phone view reads `team_log` directly and shows whole bodies,
+with collapse for long ones, so a person never meets the truncation agents do.
 
 ## Sequencing against ADR 0005
 
 ADR 0005 (mailboxes, claimable tasks, acknowledged delivery) is open and may change how messages are stored and
-addressed. The phone view reads the existing team-log API through one small adapter in `page.rs`, so it doesn't
-depend on the mailbox schema. Slices 0–2 can land before ADR 0005. If ADR 0005 changes the log's shape, the
-adapter moves with it.
+addressed. Its migration section adds mailboxes, pending lists and tasks tables and leaves `team_log` as it is, so
+the phone view, which reads `team_log`, is not built on the schema that is changing.
+
+What the page lacks today is a repository scope. A log read (`Request::Log`) takes its repository from the
+requesting session, and a browser has no session. Rule 1 therefore needs a new hub function: the logins with a
+live session in a repository (the sessions map), or with a `team_log` row in it (`from_user`). Which of the two
+counts as "enrolled" is for the ADR to decide.
 
 ## Open questions (to look up from primary sources, not assumed)
 
