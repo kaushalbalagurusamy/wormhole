@@ -7,13 +7,13 @@ dead-session cases (`tests/` has no test that sends to an ended session).
 
 ## 0. The three 2026-11-27 failures in one paragraph each
 
-- **mini-deploy (failure 1).** `ops/mini-ci/notify.sh` (RCT repo) pipes a fake `SessionStart` into
-  `wormhole hook` (line 10), then runs `mcp-channel` with `CLAUDE_CODE_SESSION_ID=mini-deploy`, sends `to:"all"`
+- **deploy-notifier (failure 1).** a team project's deploy script pipes a fake `SessionStart` into
+  `wormhole hook` (line 10), then runs `mcp-channel` with `CLAUDE_CODE_SESSION_ID=deploy-notifier`, sends `to:"all"`
   and closes after 3 s (lines 12-16). Nothing in wormhole can tell this apart from Claude Code (section 6). The
-  daemon keeps a `Sess` for `mini-deploy` in memory for good, because only `SessionEnd` removes one
-  (`src/daemon/hooks.rs:228`). A message to `session:mini-deploy` is accepted and queued in that inbox. The
-  next `notify.sh` run's fake `SessionStart` then **drains the inbox** (`hooks.rs:202` `take_inbox`) and
-  sends read receipts (`hooks.rs:286-294`). Its output goes to `/dev/null` (notify.sh:11). So the message is
+  daemon keeps a `Sess` for `deploy-notifier` in memory for good, because only `SessionEnd` removes one
+  (`src/daemon/hooks.rs:228`). A message to `session:deploy-notifier` is accepted and queued in that inbox. The
+  next the deploy script run's fake `SessionStart` then **drains the inbox** (`hooks.rs:202` `take_inbox`) and
+  sends read receipts (`hooks.rs:286-294`). Its output goes to `/dev/null` (the script discards its output). So the message is
   marked read and thrown away, with no bounce. **[code + inferred]**
 - **Idle polling (failure 2).** Without the channel flag, notices wait in the daemon's in-memory inbox until
   the next `UserPromptSubmit` or `PostToolUse` hook (`hooks.rs:210-218`). Channel push is attempted anyway
@@ -115,7 +115,7 @@ Target::Session(s) => {
   - A session target is queued into `self.sess(id)`, which **creates** a `Sess` if the daemon doesn't know
     the id.
   - A user or broadcast target is queued into **every** session the daemon holds in memory: stale ones,
-    sessions in other repos and fake ones such as mini-deploy. It is not filtered by repo.
+    sessions in other repos and fake ones such as deploy-notifier. It is not filtered by repo.
   - The sender's own session is skipped (`state.rs:208`).
 
 **Dead, never-existing or never-reading targets.**
@@ -302,9 +302,9 @@ Not determined: whether any `wormhole_delegate` call was made that day.
   - `mcp-channel` takes its id from the environment (`mcp.rs:275`);
   - socket `tool` asks only that some hook has run for the id (`sock.rs:215`).
 
-  `notify.sh` does exactly this. A script becomes a full peer: `who` lists it, it receives
+  The deploy script does exactly this. A script becomes a full peer: `who` lists it, it receives
   `user:`/`all`/`session:` messages, and it can take leases. What gets recorded is whatever the session sent
-  (any string, including `mini-deploy`).
+  (any string, including `deploy-notifier`).
 
 ## 7. Leases
 

@@ -63,7 +63,7 @@ Option B. Each part below names the concept it borrows.
 
 1. **Mailboxes are the address; sessions only consume them.**
    - Every message and task goes to a durable mailbox: `user:<login>` (any of that person's sessions),
-     `role:<name>@<repo>` (for example `role:mini-ops@RCT`, served by whichever session claims the role), or `all`.
+     `role:<name>@<repo>` (for example `role:ops@<repo>`, served by whichever session claims the role), or `all`.
    - `session:<id>` stays only as a delivery hint: if that session is gone, the message falls back to its owner's
      user mailbox, and the sender is told.
    - Every message carries a `thread` id (like A2A's `contextId`). Replies go to the thread, so they find the
@@ -125,9 +125,9 @@ Option B. Each part below names the concept it borrows.
   coexist through one auto-update cycle (ADR 0003). Old daemons keep today's behaviour, and their sessions show as
   `legacy` in `who`.
 - **Existing clients:** a fake-`SessionStart` notifier is registered as a legacy session for one release, then
-  refused. The RCT deploy notifier moves to `wormhole notify`; it has already been given a send-only task line as
+  refused. The team's deploy notifier moves to `wormhole notify`; it has already been given a send-only task line as
   a stopgap.
-- **Hosting:** the hub currently runs on one team member's Mac mini, which is about to move between networks. The
+- **Hosting:** the hub currently runs on a single team member's machine. The
   hub's store becomes the system of record for inboxes, so the host move (or a backup of the store) is a
   precondition of slice 2 going live.
 
