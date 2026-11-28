@@ -1,6 +1,6 @@
 # ADR 0005: Durable mailboxes, claimable tasks and an acknowledged delivery contract
 
-Status: **Decided overnight (pending owner review)**, 2026-11-28. It amends ADR 0001 (delegation targets) and ADR
+Status: **Decided overnight in part (pending owner review)**, 2026-11-28. Decisions 1 and 4–7 are decided; decisions 2 and 3 are **proposed** until the slice-2 experiments below are run. It amends ADR 0001 (delegation targets) and ADR
 0002 (push routing). The research it rests on is in `docs/research/2026-11-28-internals-for-adr-0005.md` (code, at
 commit 7c5707c) and `docs/research/2026-11-28-agent-protocols-for-adr-0005.md` (A2A, MCP, Claude Code channels,
 Redis Streams, fetched 2026-11-27). This is a one-way door for the wire protocol: daemons auto-update (ADR 0003),
@@ -61,18 +61,31 @@ Two smaller facts matter too:
 
 Option B. Each part below names the concept it borrows.
 
-1. **Mailboxes are the address; sessions only consume them.**
+1. **Mailboxes are the address; sessions only consume them.** (Measured 2026-11-28 on Claude Code 2.1.332: `--resume` and `--continue` keep the session id, and `--fork-session` mints a new one. So ids change when an agent starts fresh sessions, as the orchestrator above does, not on resume.)
    - Every message and task goes to a durable mailbox: `user:<login>` (any of that person's sessions),
      `role:<name>@<repo>` (for example `role:ops@<repo>`, served by whichever session claims the role), or `all`.
    - `session:<id>` stays only as a delivery hint: if that session is gone, the message falls back to its owner's
      user mailbox, and the sender is told.
-   - Every message carries a `thread` id (like A2A's `contextId`). Replies go to the thread, so they find the
-     conversation after a restart.
+   - Every message carries a `thread` id (like A2A's `contextId`). The thread records its originating mailbox, and
+     a reply goes back to that mailbox, never to a session, so it finds the conversation after a restart.
+   - **Scope:** a `user:` mailbox is per user and per repository, as the team log already is (ADR 0002), so a
+     user's sessions in other repositories don't see it. `user:<login>` with `repo=*` is an explicit opt-in.
+   - **Fan-out:** a plain message to `user:` or `role:` is delivered to every live consumer of that mailbox, and
+     each consumer acknowledges it separately. Requests (decision 4) are the opposite: work-queue semantics, where
+     exactly one consumer claims them.
+   - **Roles:** a role is held through a lease on `role:<name>@<repo>` with the existing lease rules (one holder,
+     `request_transfer` to contest, TTL renewed by activity). Messages to a role with no holder wait in the role's
+     mailbox, and the sender is told so.
 2. **At-least-once delivery with acknowledgement, modelled on Redis Streams consumer groups.**
    - The hub keeps, per mailbox, a cursor and a pending list: message, consumer session, delivered-at, delivery
      count.
    - A message is acknowledged when the consuming session's tool call or hook output actually showed it to the
      agent. Pushing it is not acknowledgement.
+   - **Who may consume and acknowledge:** only clients registered with an agent card (decision 5). A hook-only
+     session with no card, which is how a fake-`SessionStart` script appears today, gets no mailbox, only its own
+     `session:` queue. That queue is never drained by a `SessionStart` hook, so it can no longer swallow messages
+     sent to a user or role. That closes failure 1 for every message addressed as this ADR asks. It does not stop
+     a same-user process that registers a false agent card; see the limit in decision 5.
    - Unacknowledged messages are offered again after an idle timeout (default 10 minutes) to any live consumer of
      that mailbox. After a delivery cap (default 5) they are parked, and the sender gets a notice.
    - Receivers drop duplicates by sequence number (the existing "same seq means same message" rule).
@@ -94,6 +107,11 @@ Option B. Each part below names the concept it borrows.
    - An expired claim returns the task to its mailbox, and the sender is notified on every state change.
    - Terminal states are final. A follow-up is a new task in the same thread.
    - ADR 0001's single-session target becomes a mailbox target. The atomic lease hand-off stays.
+   - **A claim is not a grant.** ADR 0001's trust model is unchanged. The claiming session's own daemon evaluates
+     its local policy on that claim. A task offered again to a different consumer is evaluated again by that
+     consumer's daemon. The level comes only from the receiver's grant, never from the request or the mailbox.
+     ADR 0002's "only the target acts" becomes "only the claimant acts". Log copies and fan-out copies of a
+     request grant nothing.
 5. **Capabilities are declared at registration, issued by the daemon and enforced by the hub.**
    - A client registers with a card: kind (agent or service), owner, machine, repo, roles it may serve, whether it
      accepts tasks, and its maximum message size.
@@ -104,15 +122,22 @@ Option B. Each part below names the concept it borrows.
    - Inference from the client's name is not used.
    - Honest limit: a process running as the same OS user can read the daemon's token store, so this stops mistakes
      and misrouting, not a hostile local process.
-6. **A payload contract.**
-   - One limit, applied end to end: 32 KiB of text per message, counted before escaping, with the daemon's header
-     excluded. Anything larger is refused at send time with the limit stated. It is never cut silently.
-   - Larger content goes as a reference (a git path or commit, or an artifact URL) or as numbered chunks with
-     `part`/`of`, reassembled by the receiving daemon.
+6. **A payload contract: never cut silently.**
+   - Why 2,000 today: Claude Code caps a hook's injected context at 10,000 characters, and wormhole budgets 8,000
+     per injection across all the messages it carries (`src/text.rs:9-12`). Hook injection therefore can't carry
+     large messages whole, and the limit has to sit in delivery, not only in the send.
+   - The send limit is 32 KiB of text, counted before escaping, with the daemon's header excluded. Anything larger
+     is refused at send time, stating the limit.
+   - **Delivery:**
+     - a message that fits the injection budget is shown whole;
+     - a longer one is shown as its first part plus "full text: `wormhole_read seq=N`". Tool results are not under
+       the hook cap.
+     - It counts as acknowledged only when the full text has been shown, either injected whole or read through
+       `wormhole_read`.
    - `wormhole_log` returns full text on request (`full=true`).
-   - The 32 KiB figure is an engineering choice: well under the roughly 1,000,000 characters Claude Code's own
-     cross-session messages allow, and large enough for any instruction seen so far. Slice 3 measures it against
-     context cost.
+   - Larger content goes as a reference: a git path, a commit or an artifact URL.
+   - The 32 KiB figure is an engineering choice, well under the roughly 1,000,000 characters of Claude Code's
+     cross-session messages. Slice 4 measures its context cost.
 7. **Loop and flood guards.** Copied from Claude Code's cross-session messaging:
    - a per-sender rate limit;
    - identical repeats within 60 s are dropped;
@@ -152,10 +177,13 @@ Option B. Each part below names the concept it borrows.
   is a trace through the code and has no test.
 - **Grounded in primary documentation:** A2A states and its missing claim and resume, MCP 2026-07-28 removing
   sessions, Claude Code channel semantics, and Redis Streams semantics.
-- **Not established, and to be measured in slice 2 before its design freezes:**
-  - whether channels work in `--bg` sessions (the docs are silent);
-  - the inbox-socket message format (undocumented);
-  - whether Claude Code keeps or changes the session id on `/clear` and resume.
+- **Measured 2026-11-28:** session ids survive `--resume` and `--continue` (Claude Code 2.1.332).
+- **Not established, and to be measured in slice 2 before decisions 2 and 3 freeze:**
+  - Whether channels work in `--bg` sessions. The docs are silent. An attempt on 2026-11-28 to start a
+    background session with the development-channels flag from a non-interactive shell never produced a session
+    (control socket missing), so this is still open.
+  - The inbox-socket message format (undocumented).
+  - Whether `/clear` keeps the session id.
 - **Chosen, not measured:** the defaults (10-minute redelivery, a cap of 5, 30-minute claims, 32 KiB). Each slice
   states its measurement.
 - **Not compared:** NATS JetStream and AGNTCY.
