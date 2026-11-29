@@ -5,6 +5,7 @@ mod deleg;
 mod hooks;
 mod log;
 mod shrink;
+mod snapshot;
 pub use hooks::{STALE_DAEMON, STALE_HUB};
 mod sock;
 mod state;
@@ -82,6 +83,11 @@ impl DaemonHandle {
     /// How many times the daemon has completed a handshake with the hub.
     pub fn connects(&self) -> u64 {
         self.d.link.generation.load(Ordering::SeqCst)
+    }
+
+    /// Write what a self-update restart would lose (see `snapshot`); the next start loads it.
+    pub fn save_snapshot(&self) -> Result<(), String> {
+        self.d.save_snapshot()
     }
 
     pub async fn shutdown(self) {
@@ -187,6 +193,15 @@ impl Daemon {
         if let Some(o) = self.link.out.lock().unwrap().as_ref() {
             let _ = o.send(up);
         }
+    }
+
+    pub(crate) fn save_snapshot(&self) -> Result<(), String> {
+        let dir = self
+            .cfg
+            .socket_path
+            .parent()
+            .ok_or("socket path has no directory")?;
+        snapshot::save(&self.st.lock().unwrap(), dir)
     }
 
     /// Register `session` with the hub on the current connection if not done yet.
@@ -296,6 +311,10 @@ pub async fn start(cfg: DaemonConfig) -> Result<DaemonHandle, String> {
         .map_err(|e| format!("bind {}: {e}", cfg.http_listen))?;
     let http_addr = http.local_addr().map_err(|e| e.to_string())?;
     d.http_port.store(http_addr.port() as u64, Ordering::SeqCst);
+    // After the last step that can fail, since loading deletes the snapshot.
+    if let Some(dir) = cfg.socket_path.parent() {
+        *d.st.lock().unwrap() = snapshot::load(dir);
+    }
     let mut tasks = vec![
         tokio::spawn(link_loop(d.clone())),
         tokio::spawn(heartbeat(d.clone())),
