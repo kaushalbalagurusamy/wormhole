@@ -23,7 +23,7 @@ pub fn find(dir: &Path) -> Option<RepoInfo> {
                 .unwrap_or_else(|_| gitdir.clone());
             let config = std::fs::read_to_string(common.join("config")).unwrap_or_default();
             let id = config_value(&config, "wormhole", "repoid")
-                .or_else(|| origin_url(&config))
+                .or_else(|| config_value(&config, "remote \"origin\"", "url"))
                 .map(|u| normalize_remote(&u))
                 .unwrap_or_else(|| {
                     format!(
@@ -65,36 +65,21 @@ fn git_dir(dotgit: &Path) -> Option<PathBuf> {
     })
 }
 
-/// `key` in `[section]` of a git config file (names compared case-insensitively, as git does).
+/// `key` in `[section]` of a git config file, compared as git does: section and key names
+/// without case, a quoted subsection exactly.
 fn config_value(config: &str, section: &str, key: &str) -> Option<String> {
     let mut inside = false;
     for line in config.lines() {
         let l = line.trim();
         if l.starts_with('[') {
-            inside = l
-                .trim_matches(|c| c == '[' || c == ']')
-                .trim()
-                .eq_ignore_ascii_case(section);
+            let h = l.trim_matches(|c| c == '[' || c == ']').trim();
+            // Section names ignore case; a quoted subsection such as "origin" does not.
+            let (h_name, h_sub) = h.split_once('"').unwrap_or((h, ""));
+            let (s_name, s_sub) = section.split_once('"').unwrap_or((section, ""));
+            inside = h_name.trim().eq_ignore_ascii_case(s_name.trim()) && h_sub == s_sub;
         } else if inside {
             if let Some((k, v)) = l.split_once('=') {
                 if k.trim().eq_ignore_ascii_case(key) {
-                    return Some(v.trim().to_string());
-                }
-            }
-        }
-    }
-    None
-}
-
-fn origin_url(config: &str) -> Option<String> {
-    let mut in_origin = false;
-    for line in config.lines() {
-        let l = line.trim();
-        if l.starts_with('[') {
-            in_origin = l == "[remote \"origin\"]";
-        } else if in_origin {
-            if let Some((k, v)) = l.split_once('=') {
-                if k.trim() == "url" {
                     return Some(v.trim().to_string());
                 }
             }
@@ -290,6 +275,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(find(&base).unwrap().id, "github.com/team/proj");
+        // git compares key names without case, so `URL` names the origin's url too.
+        std::fs::write(
+            base.join(".git/config"),
+            "[remote \"origin\"]\n\tURL = git@example.com:team/upper.git\n",
+        )
+        .unwrap();
+        assert_eq!(find(&base).unwrap().id, "example.com/team/upper");
+        // A subsection name keeps its case: `ORIGIN` is another remote.
+        std::fs::write(
+            base.join(".git/config"),
+            "[remote \"ORIGIN\"]\n\turl = git@example.com:team/other.git\n[Remote \"origin\"]\n\turl = git@example.com:team/proj.git\n",
+        )
+        .unwrap();
+        assert_eq!(find(&base).unwrap().id, "example.com/team/proj");
         assert_eq!(r.branch, "feature/x");
         assert_eq!(r.root, base);
         std::fs::remove_dir_all(&base).unwrap();
