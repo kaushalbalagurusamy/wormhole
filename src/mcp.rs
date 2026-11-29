@@ -146,7 +146,7 @@ fn tools() -> Value {
             json!({
                 "to": {"type": "string", "description": "session:<id> or user:<login> (role: and all are refused)"},
                 "body": {"type": "string", "description": "The text, at most 4096 bytes; give this or body_file"},
-                "body_file": {"type": "string", "description": "Path of a file holding the text; give this or body"},
+                "body_file": {"type": "string", "description": "Repository-relative path of a file holding the text; give this or body"},
                 "ttl_seconds": {"type": "integer", "description": "Expiry, at most 604800 (7 days); default 24 hours"},
                 "burn": {"type": "boolean", "description": "Delete each machine's copy once it is read (default true)"},
             }),

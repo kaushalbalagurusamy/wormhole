@@ -5,7 +5,7 @@ use super::{sock::hub_err, state::hms, Daemon};
 use crate::private::{self, Header, Sealed};
 use crate::proto::*;
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -96,19 +96,7 @@ fn parse_target(to: &str) -> Result<Target, String> {
 fn body_arg(d: &Daemon, session: &str, args: &Value) -> Result<String, String> {
     let body = match (args["body"].as_str(), args["body_file"].as_str()) {
         (Some(b), None) => b.to_string(),
-        (None, Some(f)) => {
-            let cwd =
-                d.st.lock()
-                    .unwrap()
-                    .sessions
-                    .get(session)
-                    .and_then(|s| s.cwd.clone());
-            let p = match cwd {
-                Some(c) => c.join(f),
-                None => PathBuf::from(f),
-            };
-            std::fs::read_to_string(&p).map_err(|e| format!("cannot read body_file: {e}"))?
-        }
+        (None, Some(f)) => read_body_file(d, session, f)?,
         _ => return Err("give body or body_file, not both".into()),
     };
     if body.trim().is_empty() {
@@ -116,6 +104,80 @@ fn body_arg(d: &Daemon, session: &str, args: &Value) -> Result<String, String> {
     }
     if body.len() > MAX_BODY {
         return Err(format!("private body too large (max {MAX_BODY} bytes)"));
+    }
+    Ok(body)
+}
+
+/// `f` resolved inside the repository `root` (symlinks followed), never under the daemon's
+/// own directory `state`.
+fn confine(root: &Path, state: &Path, f: &str) -> Result<PathBuf, String> {
+    let rel = Path::new(f);
+    if rel.is_absolute() || rel.components().any(|c| c == Component::ParentDir) {
+        return Err("body_file must be a path relative to the repository".into());
+    }
+    let cannot = |e: std::io::Error| format!("cannot read body_file: {e}");
+    let root = std::fs::canonicalize(root).map_err(cannot)?;
+    let p = std::fs::canonicalize(root.join(rel)).map_err(cannot)?;
+    if !p.starts_with(&root) {
+        return Err("body_file is outside the repository".into());
+    }
+    let state = std::fs::canonicalize(state).unwrap_or_else(|_| state.to_path_buf());
+    if p.starts_with(&state) {
+        return Err(PROTECTED.into());
+    }
+    Ok(p)
+}
+
+const PROTECTED: &str = "body_file is a protected file";
+
+/// The text of a `body_file`: a regular file in the session's repository, not protected,
+/// at most `MAX_BODY` bytes.
+fn read_body_file(d: &Daemon, session: &str, f: &str) -> Result<String, String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let root =
+        d.st.lock()
+            .unwrap()
+            .sessions
+            .get(session)
+            .and_then(|s| s.repo.as_ref().map(|r| r.root.clone()))
+            .ok_or("body_file needs a session in a git repository")?;
+    let p = confine(&root, &d.private_dir, f)?;
+    let rel = std::fs::canonicalize(&root)
+        .ok()
+        .and_then(|r| {
+            p.strip_prefix(r)
+                .ok()
+                .map(|x| x.to_string_lossy().into_owned())
+        })
+        .unwrap_or_default();
+    if super::hooks::is_protected(d, session, &rel) {
+        return Err(PROTECTED.into());
+    }
+    let cannot = |e: std::io::Error| format!("cannot read body_file: {e}");
+    let too_large = || format!("private body too large (max {MAX_BODY} bytes)");
+    let m = std::fs::symlink_metadata(&p).map_err(cannot)?;
+    if !m.is_file() {
+        return Err("body_file is not a regular file".into());
+    }
+    if m.len() > MAX_BODY as u64 {
+        return Err(too_large());
+    }
+    // O_NONBLOCK so a file swapped for a FIFO after the check cannot hang the daemon.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&p)
+        .map_err(cannot)?;
+    if !file.metadata().map_err(cannot)?.is_file() {
+        return Err("body_file is not a regular file".into());
+    }
+    let mut body = String::new();
+    file.take(MAX_BODY as u64 + 1)
+        .read_to_string(&mut body)
+        .map_err(cannot)?;
+    if body.len() > MAX_BODY {
+        return Err(too_large());
     }
     Ok(body)
 }
@@ -340,6 +402,32 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn body_file_stays_in_the_repository_and_out_of_the_daemon_directory() {
+        let base = std::env::temp_dir().join(format!("wh-bodyfile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (repo, state) = (base.join("repo"), base.join("repo/.run"));
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(repo.join("secret.txt"), "s").unwrap();
+        std::fs::write(state.join("private-key"), "k").unwrap();
+        std::fs::write(base.join("outside.txt"), "o").unwrap();
+        std::os::unix::fs::symlink(base.join("outside.txt"), repo.join("link")).unwrap();
+        assert!(confine(&repo, &state, "secret.txt").is_ok());
+        let err = |f: &str| confine(&repo, &state, f).unwrap_err();
+        assert_eq!(
+            err("/etc/hosts"),
+            "body_file must be a path relative to the repository"
+        );
+        assert_eq!(
+            err("../outside.txt"),
+            "body_file must be a path relative to the repository"
+        );
+        assert_eq!(err("link"), "body_file is outside the repository");
+        assert_eq!(err(".run/private-key"), PROTECTED);
+        assert!(err("missing").starts_with("cannot read body_file: "));
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

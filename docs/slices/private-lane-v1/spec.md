@@ -117,7 +117,17 @@ text), optional `ttl_seconds`, optional `burn`. Checks, in order, all before any
 2. `to`: `role:...` or `all` -> `private messages go to session:<id> or user:<login> only; role: and all are refused`;
    anything else not `session:`/`user:` -> the same error;
 3. body: both or neither -> `give body or body_file, not both`; `body_file` unreadable -> `cannot read body_file: ...`;
-   empty after trim -> `empty message`; more than `MAX_BODY` bytes -> `private body too large (max 4096 bytes)`;
+   empty after trim -> `empty message`; more than `MAX_BODY` bytes -> `private body too large (max 4096 bytes)`.
+   `body_file` is confined to the session's repository:
+   - no session repository -> `body_file needs a session in a git repository`;
+   - an absolute path or any `..` component -> `body_file must be a path relative to the repository`;
+   - joined to the repository root and canonicalized (symlinks resolved), it must stay under the canonical root,
+     else `body_file is outside the repository`;
+   - anything under the canonical daemon directory (key, pins, hook token) or matching the daemon's `protected`
+     globs -> `body_file is a protected file`;
+   - only a regular file (checked before opening, then opened `O_NOFOLLOW|O_NONBLOCK` and checked again), else
+     `body_file is not a regular file`; the length is checked from the metadata and the read is capped at
+     `MAX_BODY + 1` bytes;
 4. `ttl_seconds` above 604800 -> `ttl_seconds must be at most 604800 (7 days)`; 0 or absent -> config default;
 5. `Keys {to}`; no keys -> `user:` target: `<login> has no machine that accepts private messages; nothing was sent`;
    `session:` target: `session <id> is on a machine that does not accept private messages; nothing was sent`;
