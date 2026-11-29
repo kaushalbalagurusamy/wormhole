@@ -247,6 +247,7 @@ async fn ensure_session(d: &Daemon, session: &str, cwd: Option<&Path>, deadline:
         let s = st.sess(session);
         s.touch();
         if let Some(c) = cwd {
+            let found = pinned(s.repo.as_ref(), c, found);
             if s.cwd.as_deref() != Some(c) || s.repo != found {
                 s.cwd = Some(c.to_path_buf());
                 if s.repo != found {
@@ -257,6 +258,32 @@ async fn ensure_session(d: &Daemon, session: &str, cwd: Option<&Path>, deadline:
         }
     }
     !matches!(d.hello(session, deadline).await, Err(HubError::Unavailable))
+}
+
+/// The session's repository for a hook from `cwd`. Once known, its root and id stay fixed
+/// while the cwd is under that root or in no repository: a `.git` or git config written
+/// beneath the root must not re-root the session or change its id. Only the branch is
+/// re-read. A cwd in another checkout or repository moves the session as before.
+fn pinned(
+    cur: Option<&repo::RepoInfo>,
+    cwd: &Path,
+    found: Option<repo::RepoInfo>,
+) -> Option<repo::RepoInfo> {
+    let Some(r) = cur else {
+        return found;
+    };
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let inside = cwd.starts_with(&r.root) || canon(cwd).starts_with(canon(&r.root));
+    if found.is_some() && !inside {
+        return found;
+    }
+    let branch = repo::find(&r.root)
+        .filter(|f| f.root == r.root)
+        .map_or_else(|| r.branch.clone(), |f| f.branch);
+    Some(repo::RepoInfo {
+        branch,
+        ..r.clone()
+    })
 }
 
 /// Deliver queued notices that fit, leaving the rest for next time.
