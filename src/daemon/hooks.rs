@@ -551,6 +551,8 @@ async fn lease_check(
             false,
         );
     };
+    let key = (repo_id.clone(), rel.clone());
+    let had = d.st.lock().unwrap().sess(session).tokens.contains_key(&key);
     let first = scope_check(d, session, &repo_id, &root, &rel, deadline).await;
     // The session-root spelling is always checked too: a `.git` beneath the root (real or
     // planted, they look the same on disk) may add the worktree-relative check, never
@@ -558,12 +560,25 @@ async fn lease_check(
     let Some((sroot, alt)) = alt.filter(|(r, a)| *r != root || *a != rel) else {
         return first;
     };
-    let second = scope_check(d, session, &repo_id, &sroot, &alt, deadline).await;
     let denied = |v: &Value| decision_of(v) == Some("deny");
     if denied(&first.0) {
         return first;
     }
+    let second = scope_check(d, session, &repo_id, &sroot, &alt, deadline).await;
     if denied(&second.0) {
+        // A refused edit keeps no lease this call took under the other spelling.
+        if !had {
+            let token = d.st.lock().unwrap().sess(session).tokens.remove(&key);
+            if let Some(token) = token {
+                let release = Request::LeaseRelease {
+                    session: session.into(),
+                    repo: key.0,
+                    scope: key.1,
+                    token,
+                };
+                let _ = d.request(release, deadline).await;
+            }
+        }
         return second;
     }
     let ctx = join(&[context_of(&first.0), context_of(&second.0)]);
