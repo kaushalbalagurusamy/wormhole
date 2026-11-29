@@ -1,0 +1,98 @@
+//! A session's repository and root are fixed by where it starts: a later hook `cwd` inside
+//! that root, or a change to the repository's git config, does not move them. Paths inside
+//! a `.git` are refused to edit tools, and a refused edit leaves no lease behind.
+
+mod common;
+
+use common::*;
+use serde_json::json;
+use std::fs::{create_dir_all, write};
+use std::path::Path;
+
+/// A linked-worktree layout at `wt`, registered in `main`'s `.git/worktrees/<name>`.
+fn add_worktree(main: &Path, wt: &Path, name: &str) {
+    let admin = main.join(".git/worktrees").join(name);
+    create_dir_all(&admin).unwrap();
+    write(admin.join("commondir"), "../..\n").unwrap();
+    write(admin.join("HEAD"), format!("ref: refs/heads/{name}\n")).unwrap();
+    write(
+        admin.join("gitdir"),
+        format!("{}\n", wt.join(".git").display()),
+    )
+    .unwrap();
+    create_dir_all(wt).unwrap();
+    write(wt.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+}
+
+/// `secrets/**` protected; A holds `secrets/k`; B has started in its own checkout.
+async fn setup() -> Net {
+    let n = net(Opts {
+        protected: vec!["secrets/**".into()],
+        ..Opts::default()
+    })
+    .await;
+    hook(&n.a, session_start(SA, &n.repo_a)).await;
+    hook(&n.b, session_start(SB, &n.repo_b)).await;
+    create_dir_all(n.repo_b.join("secrets")).unwrap();
+    write(n.repo_b.join("secrets/k"), "k").unwrap();
+    tool(&n.a, SA, "lease", json!({"scope": "secrets/k"}))
+        .await
+        .unwrap();
+    n
+}
+
+async fn expect_deny(n: &Net, cwd: &Path, file: &str) {
+    let r = hook(&n.b, pre_edit(SB, cwd, file)).await;
+    assert_eq!(decision(&r).as_deref(), Some("deny"), "{file}: {r}");
+}
+
+async fn b_leases(n: &Net) -> Vec<String> {
+    api_state(&n.hub).await["leases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|l| l["session"] == SB)
+        .map(|l| l["scope"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn hook_cwd_below_a_nested_checkout_keeps_the_session_root() {
+    let n = setup().await;
+    add_worktree(&n.repo_b, &n.repo_b.join("secrets"), "s");
+    expect_deny(&n, &n.repo_b.join("secrets"), "k").await;
+}
+
+#[tokio::test]
+async fn repository_id_stays_as_the_session_found_it() {
+    let n = setup().await;
+    write(
+        n.repo_b.join(".git/config"),
+        "[remote \"origin\"]\n\turl = git@example.com:team/proj.git\n[wormhole]\n\trepoid = example.com/other/x\n",
+    )
+    .unwrap();
+    expect_deny(&n, &n.repo_b, "secrets/k").await;
+}
+
+#[tokio::test]
+async fn edits_inside_git_dirs_are_refused() {
+    let n = setup().await;
+    for f in [
+        ".git/config",
+        ".git/worktrees/s/gitdir",
+        "secrets/.git",
+        "src/.GIT/x",
+    ] {
+        expect_deny(&n, &n.repo_b, f).await;
+    }
+    assert!(b_leases(&n).await.is_empty());
+}
+
+#[tokio::test]
+async fn refused_edit_leaves_no_lease_behind() {
+    let n = setup().await;
+    add_worktree(&n.repo_b, &n.repo_b.join("secrets"), "s");
+    expect_deny(&n, &n.repo_b, "secrets/k").await;
+    let ls = b_leases(&n).await;
+    assert!(ls.is_empty(), "refused edit left B holding {ls:?}");
+}
