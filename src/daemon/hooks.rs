@@ -18,6 +18,9 @@ use std::time::Instant;
 pub const STALE_HUB: &str = "[wormhole] Coordination state is stale: the wormhole hub did not answer, so leases were not checked and other sessions' recent activity may be missing. The action was not blocked.";
 pub const STALE_DAEMON: &str = "[wormhole] Coordination state is stale: the local wormhole daemon did not answer, so other sessions' work and leases are unknown. The action was not blocked.";
 
+const OUTSIDE: &str =
+    "[wormhole] This edit is outside the session's repository and was not lease-checked.";
+
 pub(super) const EDIT_TOOLS: &[&str] = &["Edit", "Write", "MultiEdit", "NotebookEdit"];
 
 pub(crate) async fn serve_http(d: Arc<Daemon>, l: tokio::net::TcpListener) {
@@ -302,25 +305,31 @@ pub(crate) fn take_inbox(d: &Daemon, session: &str) -> String {
     text
 }
 
-/// Repo id and repo-relative path for an edit-like tool input, resolved through symlinks
-/// and `..`; `None` when the file is outside the repository.
-pub(super) fn tool_path(d: &Daemon, session: &str, input: &Value) -> Option<(String, String)> {
+/// Repo id, the canonical root the path is relative to, and the path, for an edit-like tool
+/// input, resolved through symlinks and `..`. The path is relative to the file's own
+/// worktree when that worktree belongs to the session's repository (a sibling or nested
+/// linked worktree), else to the session's root; `None` when the file is outside both.
+pub(super) fn tool_path(
+    d: &Daemon,
+    session: &str,
+    input: &Value,
+) -> Option<(String, PathBuf, String)> {
     let ti = &input["tool_input"];
     let file = ti["file_path"]
         .as_str()
         .or_else(|| ti["notebook_path"].as_str())?;
-    let (id, root, cwd) = {
+    let (r, cwd) = {
         let st = d.st.lock().unwrap();
         let s = st.sessions.get(session)?;
-        let r = s.repo.as_ref()?;
-        (r.id.clone(), r.root.clone(), s.cwd.clone()?)
+        (s.repo.clone()?, s.cwd.clone()?)
     };
-    let rel = repo::canonical_relative(&root, &cwd, file)?;
+    let (root, rel) = resolve(&r, &cwd, file)?;
     // Cleaned once here so the lease check, the protection check and the reported activity
     // all use the same path. One over MAX_FIELD comes back uncleaned (cleaning would cut it
     // to a different, shorter path) for the caller to refuse.
     Some((
-        id,
+        r.id,
+        root,
         if rel.len() <= MAX_FIELD {
             text::plain(&rel, MAX_FIELD)
         } else {
@@ -329,15 +338,46 @@ pub(super) fn tool_path(d: &Daemon, session: &str, input: &Value) -> Option<(Str
     ))
 }
 
-/// Protected-glob match; case-insensitive where the repository's filesystem is.
+fn resolve(r: &repo::RepoInfo, cwd: &Path, file: &str) -> Option<(PathBuf, String)> {
+    let mut cur = cwd.join(file);
+    let near = loop {
+        if let Ok(c) = std::fs::canonicalize(&cur) {
+            break c;
+        }
+        cur = cur.parent()?.to_path_buf();
+    };
+    let dir = if near.is_dir() {
+        Some(near.as_path())
+    } else {
+        near.parent()
+    };
+    if let Some(f) = dir.and_then(repo::find).filter(|f| f.id == r.id) {
+        if let Some(rel) = repo::canonical_relative(&f.root, cwd, file) {
+            return Some((f.root, rel));
+        }
+    }
+    let root = std::fs::canonicalize(&r.root).ok()?;
+    let rel = repo::canonical_relative(&root, cwd, file)?;
+    Some((root, rel))
+}
+
+/// Protected-glob match against the session's root; case-insensitive where its filesystem is.
 pub(super) fn is_protected(d: &Daemon, session: &str, rel: &str) -> bool {
-    let ci =
+    let root =
         d.st.lock()
             .unwrap()
             .sessions
             .get(session)
-            .and_then(|s| s.repo.as_ref().map(|r| r.root.clone()))
-            .is_some_and(|root| repo::case_insensitive(&root));
+            .and_then(|s| s.repo.as_ref().map(|r| r.root.clone()));
+    match root {
+        Some(root) => is_protected_at(d, &root, rel),
+        None => d.cfg.protected.iter().any(|g| glob::matches(g, rel)),
+    }
+}
+
+/// Protected-glob match for a path relative to `root`; case-insensitive where its filesystem is.
+pub(super) fn is_protected_at(d: &Daemon, root: &Path, rel: &str) -> bool {
+    let ci = repo::case_insensitive(root);
     d.cfg.protected.iter().any(|g| {
         glob::matches(g, rel) || (ci && glob::matches(&g.to_lowercase(), &rel.to_lowercase()))
     })
@@ -426,12 +466,28 @@ async fn lease_check(
         tool_path(d, session, input)
     };
     if path.is_none() && !blank {
-        return (json!({}), false);
+        let written = ti["file_path"]
+            .as_str()
+            .or_else(|| ti["notebook_path"].as_str())
+            .map(Path::new);
+        let outside = written.is_some_and(|p| {
+            p.is_absolute()
+                || p.components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+        });
+        return (
+            if outside {
+                output("PreToolUse", OUTSIDE)
+            } else {
+                json!({})
+            },
+            false,
+        );
     }
     if !hub_ok {
         return (output("PreToolUse", STALE_HUB), false);
     }
-    let Some((repo_id, rel)) = path.filter(|(_, rel)| rel.len() <= MAX_FIELD) else {
+    let Some((repo_id, root, rel)) = path.filter(|(_, _, rel)| rel.len() <= MAX_FIELD) else {
         // Deny only if the hub answers now: `hub_ok` can be a cached registration.
         let beat = Request::Heartbeat {
             session: session.into(),
@@ -444,7 +500,7 @@ async fn lease_check(
             false,
         );
     };
-    let protected = is_protected(d, session, &rel);
+    let protected = is_protected_at(d, &root, &rel);
     let ttl_ms = d.cfg.lease_ttl.as_millis() as u64;
     let key = (repo_id.clone(), rel.clone());
     let token = d.st.lock().unwrap().sess(session).tokens.get(&key).copied();
@@ -530,16 +586,20 @@ async fn record_activity(
     deadline: Instant,
 ) -> bool {
     let tool = input["tool_name"].as_str().unwrap_or("");
-    let path = tool_path(d, session, input).filter(|(_, rel)| rel.len() <= MAX_FIELD);
+    let path = tool_path(d, session, input).filter(|(_, _, rel)| rel.len() <= MAX_FIELD);
     let last = d.st.lock().unwrap().last_seq.unwrap_or(0);
     if tool == "Read" {
-        if let Some(k) = path {
-            d.st.lock().unwrap().sess(session).reads.insert(k, last);
+        if let Some((id, _, rel)) = path {
+            d.st.lock()
+                .unwrap()
+                .sess(session)
+                .reads
+                .insert((id, rel), last);
         }
         return true;
     }
     let (kind, repo_id, paths, summary) = if EDIT_TOOLS.contains(&tool) {
-        let Some((repo_id, rel)) = path else {
+        let Some((repo_id, _, rel)) = path else {
             return true;
         };
         // Your own edit counts as having read the result.
@@ -723,4 +783,78 @@ pub(crate) async fn who_text(
         &body,
     );
     Ok(text::assemble(&[block]).0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::{create_dir_all, write};
+
+    /// A linked worktree at `wt` of the repository whose git dir is `gitdir`, written by hand.
+    fn worktree(gitdir: &Path, name: &str, wt: &Path) {
+        let admin = gitdir.join("worktrees").join(name);
+        create_dir_all(&admin).unwrap();
+        write(admin.join("commondir"), "../..\n").unwrap();
+        write(admin.join("HEAD"), "ref: refs/heads/f\n").unwrap();
+        create_dir_all(wt.join("src")).unwrap();
+        write(wt.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+    }
+
+    fn repo_at(dir: &Path, origin: Option<&str>) {
+        create_dir_all(dir.join(".git")).unwrap();
+        create_dir_all(dir.join("src")).unwrap();
+        write(dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        let cfg = origin.map_or(String::new(), |u| {
+            format!("[remote \"origin\"]\n\turl = {u}\n")
+        });
+        write(dir.join(".git/config"), cfg).unwrap();
+    }
+
+    #[test]
+    fn resolves_against_the_files_own_worktree() {
+        let base = std::env::temp_dir().join(format!("wh-resolve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        create_dir_all(&base).unwrap();
+        let base = std::fs::canonicalize(&base).unwrap();
+        let proj = base.join("proj");
+        repo_at(&proj, Some("git@example.com:team/proj.git"));
+        worktree(&proj.join(".git"), "f", &base.join("proj-f"));
+        worktree(&proj.join(".git"), "n", &proj.join(".worktrees/n"));
+        repo_at(
+            &proj.join("vendor/sub"),
+            Some("git@example.com:team/sub.git"),
+        );
+        let lo = base.join("lo");
+        repo_at(&lo, None);
+        worktree(&lo.join(".git"), "f", &lo.join(".worktrees/f"));
+        create_dir_all(base.join("other")).unwrap();
+
+        let r = repo::find(&proj).unwrap();
+        let at = |file: &str| resolve(&r, &proj, file);
+        let sib = base.join("proj-f/src/lib.rs");
+        assert_eq!(
+            at(sib.to_str().unwrap()),
+            Some((base.join("proj-f"), "src/lib.rs".into()))
+        );
+        assert_eq!(at("../proj-f/src/lib.rs").unwrap().1, "src/lib.rs");
+        assert_eq!(
+            at(".worktrees/n/src/lib.rs"),
+            Some((proj.join(".worktrees/n"), "src/lib.rs".into()))
+        );
+        assert_eq!(
+            at("vendor/sub/src/x.rs"),
+            Some((proj.clone(), "vendor/sub/src/x.rs".into()))
+        );
+        assert_eq!(at("src/new.rs"), Some((proj.clone(), "src/new.rs".into())));
+        assert_eq!(at("../other/x.rs"), None);
+
+        let r = repo::find(&lo).unwrap();
+        assert_eq!(
+            resolve(&r, &lo, ".worktrees/f/src/lib.rs"),
+            Some((lo.clone(), ".worktrees/f/src/lib.rs".into()))
+        );
+        worktree(&lo.join(".git"), "s", &base.join("lo-s"));
+        assert_eq!(resolve(&r, &lo, "../lo-s/src/lib.rs"), None);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
 }
