@@ -125,8 +125,9 @@ text), optional `ttl_seconds`, optional `burn`. Checks, in order, all before any
      else `body_file is outside the repository`;
    - an empty path, or one that normalizes to empty or `.` -> `body_file must name a file in the repository`;
    - anything under the canonical daemon directory (key, pins, hook token), matching the daemon's `protected`
-     globs, or matching the delegation denylist's paths (a configured policy's own `denied_path`; with no policy
-     configured, `delegation::DEFAULT_DENY_PATHS`, lowercase glob match) -> `body_file is a protected file`;
+     globs, or matching the delegation deny paths (`delegation::DEFAULT_DENY_PATHS` always, lowercase normalised
+     glob match, plus a configured policy's `denied_path`; a policy can only add denials, so a disabled or narrowed
+     denylist never drops the defaults) -> `body_file is a protected file`;
    - a configured delegation policy that fails to load refuses the send:
      `body_file refused: delegation policy: <load error>` (never a fallback to the defaults);
    - only a regular file (checked before opening, then opened `O_NOFOLLOW|O_NONBLOCK` and checked again), else

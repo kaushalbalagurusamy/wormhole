@@ -266,19 +266,16 @@ fn read_body_file(d: &Daemon, session: &str, f: &str) -> Result<String, String> 
     })
 }
 
-/// The delegation denylist's paths: a loaded policy's own, else the built-in secret globs.
+/// The built-in secret globs always, plus a configured policy's denylist: a policy can only
+/// add denials here, never drop the defaults.
 fn deny_hit(policy: Option<&crate::delegation::Policy>, rel: &str) -> bool {
-    match policy {
-        Some(p) => p.denied_path(rel).is_some(),
-        None => {
-            let lower = crate::delegation::normalize_path(rel)
-                .unwrap_or_else(|| rel.to_string())
-                .to_lowercase();
-            crate::delegation::DEFAULT_DENY_PATHS
-                .iter()
-                .any(|g| crate::glob::matches(g, &lower))
-        }
-    }
+    let lower = crate::delegation::normalize_path(rel)
+        .unwrap_or_else(|| rel.to_string())
+        .to_lowercase();
+    crate::delegation::DEFAULT_DENY_PATHS
+        .iter()
+        .any(|g| crate::glob::matches(g, &lower))
+        || policy.is_some_and(|p| p.denied_path(rel).is_some())
 }
 
 /// The `send_private` tool: every check before anything private is sent, then one sealed
