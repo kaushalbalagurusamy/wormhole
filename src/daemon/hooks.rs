@@ -261,11 +261,9 @@ async fn ensure_session(d: &Daemon, session: &str, cwd: Option<&Path>, deadline:
 }
 
 /// The session's repository for a hook from `cwd`. Once known, its root and id stay fixed
-/// while the cwd is in no repository, or under that root in a checkout sharing its git dir
-/// (the root itself, or a nested worktree, real or planted): git config or a `.git` written
+/// while the cwd is under that root or in no repository: a `.git` or git config written
 /// beneath the root must not re-root the session or change its id. Only the branch is
-/// re-read. A cwd in a separate repository (a submodule, a nested clone) or outside the
-/// root moves the session as before.
+/// re-read. A cwd in another checkout or repository moves the session as before.
 fn pinned(
     cur: Option<&repo::RepoInfo>,
     cwd: &Path,
@@ -276,12 +274,8 @@ fn pinned(
     };
     let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let inside = cwd.starts_with(&r.root) || canon(cwd).starts_with(canon(&r.root));
-    if let Some(f) = found.filter(|f| {
-        !inside
-            || (f.root != r.root
-                && repo::session_common_dir(&f.root) != repo::session_common_dir(&r.root))
-    }) {
-        return Some(f);
+    if found.is_some() && !inside {
+        return found;
     }
     let branch = repo::find(&r.root)
         .filter(|f| f.root == r.root)
