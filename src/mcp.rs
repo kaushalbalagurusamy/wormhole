@@ -5,6 +5,7 @@
 use crate::local::LocalClient;
 use serde_json::{json, Value};
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
@@ -197,6 +198,30 @@ pub fn channel_notification(notice: &Value) -> Value {
     })
 }
 
+/// Each surface (tool results, channel pushes) tells the session once per daemon build.
+static TOOL_SEEN: Mutex<Option<String>> = Mutex::new(None);
+static PUSH_SEEN: Mutex<Option<String>> = Mutex::new(None);
+
+/// The notice for a daemon `ping` reply naming another build than ours, once per build in
+/// `seen`. This process keeps serving the tool schemas it started with until Claude Code
+/// restarts it, so the session must be told.
+fn update_notice(ours: &str, ping: &Value, seen: &Mutex<Option<String>>) -> Option<String> {
+    let sha = |c: &str| c.len() == 40 && c.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    let theirs = ping["commit"].as_str().filter(|c| sha(c))?;
+    if !sha(ours) || theirs == ours {
+        return None;
+    }
+    let mut seen = seen.lock().unwrap();
+    if seen.as_deref() == Some(theirs) {
+        return None;
+    }
+    *seen = Some(theirs.to_string());
+    Some(format!(
+        "[wormhole] Updated to {}; restart this Claude session (claude --continue keeps this conversation) to get new tools.",
+        &theirs[..7]
+    ))
+}
+
 fn daemon_tool(name: &str) -> Option<&'static str> {
     Some(match name {
         "wormhole_who" => "who",
@@ -229,12 +254,18 @@ async fn call_tool(socket: &std::path::Path, session: Option<&str>, params: &Val
             let mut c = LocalClient::connect(socket)
                 .await
                 .map_err(|e| format!("wormhole daemon unreachable: {e}"))?;
-            c.call("tool", json!({"session": s, "name": op, "args": args}))
-                .await
+            let ping = c.call("ping", json!({})).await.unwrap_or_default();
+            let text = c
+                .call("tool", json!({"session": s, "name": op, "args": args}))
+                .await?;
+            let text = text["text"].as_str().unwrap_or("").to_string();
+            Ok(match update_notice(crate::COMMIT, &ping, &TOOL_SEEN) {
+                Some(n) => format!("{text}\n\n{n}"),
+                None => text,
+            })
         })
         .await
-        .unwrap_or_else(|_| Err("wormhole daemon did not answer".into()))
-        .map(|v| v["text"].as_str().unwrap_or("").to_string()),
+        .unwrap_or_else(|_| Err("wormhole daemon did not answer".into())),
     };
     match r {
         Ok(t) => json!({"content": [{"type": "text", "text": t}], "isError": false}),
@@ -245,23 +276,29 @@ async fn call_tool(socket: &std::path::Path, session: Option<&str>, params: &Val
 }
 
 /// Forward the daemon's notices for `session` to stdout as channel notifications,
-/// reattaching if the daemon restarts.
+/// reattaching if the daemon restarts, and say so once when it runs another build.
 async fn push_loop(socket: PathBuf, session: String, out: mpsc::UnboundedSender<Value>) {
+    let check = |ping: &Value| {
+        update_notice(crate::COMMIT, ping, &PUSH_SEEN)
+            .map(|n| channel_notification(&json!({"text": n, "meta": {"kind": "update"}})))
+    };
     loop {
         if let Ok(mut c) = LocalClient::connect(&socket).await {
             if c.call("attach", json!({"session": session})).await.is_ok() {
-                loop {
+                let mut ping = c.call("ping", json!({})).await;
+                while let Ok(p) = &ping {
+                    if let Some(n) = check(p) {
+                        if out.send(n).is_err() {
+                            return;
+                        }
+                    }
                     match c.next_push(Duration::from_secs(30)).await {
                         Some(n) => {
                             if out.send(channel_notification(&n)).is_err() {
                                 return;
                             }
                         }
-                        None => {
-                            if c.call("ping", json!({})).await.is_err() {
-                                break;
-                            }
-                        }
+                        None => ping = c.call("ping", json!({})).await,
                     }
                 }
             }
@@ -403,5 +440,40 @@ mod tests {
         assert_eq!(n["params"]["meta"]["seq"], "7");
         assert!(n["params"]["meta"].get("bad-key").is_none());
         assert!(n.get("id").is_none());
+    }
+
+    #[test]
+    fn update_notice_once_per_new_daemon_build() {
+        let ours = "1111111111111111111111111111111111111111";
+        let newer = "abcdef0123456789abcdef0123456789abcdef01";
+        let newest = "fedcba9876543210fedcba9876543210fedcba98";
+        let seen = std::sync::Mutex::new(None);
+        // Same build, an older daemon without the field, and an unknown build: nothing.
+        assert_eq!(update_notice(ours, &json!({"commit": ours}), &seen), None);
+        assert_eq!(update_notice(ours, &json!({}), &seen), None);
+        assert_eq!(
+            update_notice(ours, &json!({"commit": "unknown"}), &seen),
+            None
+        );
+        assert_eq!(
+            update_notice(ours, &json!({"commit": "not-a-sha"}), &seen),
+            None
+        );
+        assert_eq!(
+            update_notice("unknown", &json!({"commit": newer}), &seen),
+            None
+        );
+        // A different daemon build: told once, with its short sha.
+        let n = update_notice(ours, &json!({"commit": newer}), &seen).expect("notice");
+        assert_eq!(
+            n,
+            "[wormhole] Updated to abcdef0; restart this Claude session (claude --continue keeps this conversation) to get new tools."
+        );
+        assert_eq!(update_notice(ours, &json!({"commit": newer}), &seen), None);
+        // A later update tells again.
+        assert!(update_notice(ours, &json!({"commit": newest}), &seen)
+            .unwrap()
+            .contains("fedcba9"));
+        assert_eq!(update_notice(ours, &json!({"commit": newest}), &seen), None);
     }
 }
