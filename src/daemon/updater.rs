@@ -358,6 +358,10 @@ async fn attempt(d: &Arc<Daemon>, cfg: &UpdateConfig, target: &str) {
         d.set_status("restarting");
         // Let the status frame leave before the process goes.
         tokio::time::sleep(Duration::from_millis(500)).await;
+        // Last, so nothing that arrived during the wait is missed; the new binary loads it.
+        if let Err(e) = d.save_snapshot() {
+            eprintln!("wormhole daemon: inbox snapshot not saved: {e}");
+        }
         std::process::exit(75);
     }
 }

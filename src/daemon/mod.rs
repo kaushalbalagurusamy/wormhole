@@ -5,6 +5,7 @@ mod deleg;
 mod hooks;
 mod log;
 mod shrink;
+mod snapshot;
 pub use hooks::{STALE_DAEMON, STALE_HUB};
 mod sock;
 mod state;
@@ -82,6 +83,11 @@ impl DaemonHandle {
     /// How many times the daemon has completed a handshake with the hub.
     pub fn connects(&self) -> u64 {
         self.d.link.generation.load(Ordering::SeqCst)
+    }
+
+    /// Write what a self-update restart would lose (see `snapshot`); the next start loads it.
+    pub fn save_snapshot(&self) -> Result<(), String> {
+        self.d.save_snapshot()
     }
 
     pub async fn shutdown(self) {
@@ -189,6 +195,15 @@ impl Daemon {
         }
     }
 
+    pub(crate) fn save_snapshot(&self) -> Result<(), String> {
+        let dir = self
+            .cfg
+            .socket_path
+            .parent()
+            .ok_or("socket path has no directory")?;
+        snapshot::save(&self.st.lock().unwrap(), dir)
+    }
+
     /// Register `session` with the hub on the current connection if not done yet.
     pub async fn hello(&self, session: &str, deadline: Instant) -> Result<(), HubError> {
         let gen = self.link.generation.load(Ordering::SeqCst);
@@ -280,9 +295,13 @@ pub async fn start(cfg: DaemonConfig) -> Result<DaemonHandle, String> {
             .parent()
             .ok_or("socket path has no directory")?,
     )?;
+    let snapshot_dir = cfg
+        .socket_path
+        .parent()
+        .ok_or("socket path has no directory")?;
     let d = Arc::new(Daemon {
         cfg: cfg.clone(),
-        st: Mutex::new(State::default()),
+        st: Mutex::new(snapshot::load(snapshot_dir)),
         link: Link::default(),
         http_port: AtomicU64::new(0),
         hook_token: hook_token.clone(),
