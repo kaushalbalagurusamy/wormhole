@@ -89,6 +89,11 @@ fn common_dir(root: &Path) -> Option<(PathBuf, bool)> {
 /// A `.git` planted in a subdirectory, even one copying the config or pointing at a real
 /// worktree's admin dir, is not.
 pub fn registered_worktree_of(wt: &Path, root: &Path) -> bool {
+    // Only the session's own root may have a `.git` directory; a linked worktree's is a
+    // regular file (not a symlink), so a planted `.git` directory is refused outright.
+    if !std::fs::symlink_metadata(wt.join(".git")).is_ok_and(|m| m.file_type().is_file()) {
+        return false;
+    }
     match (common_dir(wt), common_dir(root)) {
         (Some((a, linked)), Some((b, _))) => linked && a == b,
         _ => false,
