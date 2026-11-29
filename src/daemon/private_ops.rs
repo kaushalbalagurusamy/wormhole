@@ -110,6 +110,7 @@ fn body_arg(d: &Daemon, session: &str, args: &Value) -> Result<String, String> {
 
 const PROTECTED: &str = "body_file is a protected file";
 const OUTSIDE: &str = "body_file is outside the repository";
+const NO_FILE: &str = "body_file must name a file in the repository";
 const CHANGED: &str = "body_file changed while it was read";
 
 fn cannot(e: std::io::Error) -> String {
@@ -123,6 +124,9 @@ fn confine(root: &Path, state: &Path, f: &str) -> Result<PathBuf, String> {
     if rel.is_absolute() || rel.components().any(|c| c == Component::ParentDir) {
         return Err("body_file must be a path relative to the repository".into());
     }
+    if crate::delegation::normalize_path(f).is_none() {
+        return Err(NO_FILE.into());
+    }
     let p = std::fs::canonicalize(root.join(rel)).map_err(cannot)?;
     within(root, state, &p)?;
     Ok(p)
@@ -134,6 +138,9 @@ fn within(root: &Path, state: &Path, p: &Path) -> Result<String, String> {
     let rel = p.strip_prefix(root).map_err(|_| OUTSIDE.to_string())?;
     if p.starts_with(state) {
         return Err(PROTECTED.into());
+    }
+    if rel.as_os_str().is_empty() {
+        return Err(NO_FILE.into());
     }
     Ok(rel.to_string_lossy().into_owned())
 }
@@ -246,9 +253,26 @@ fn read_body_file(d: &Daemon, session: &str, f: &str) -> Result<String, String> 
             .get(session)
             .and_then(|s| s.repo.as_ref().map(|r| r.root.clone()))
             .ok_or("body_file needs a session in a git repository")?;
+    let policy = d
+        .cfg
+        .delegation_policy
+        .as_ref()
+        .and_then(|p| crate::delegation::Policy::load(p).ok());
     open_confined(&root, &d.private_dir, f, &|rel| {
-        super::hooks::is_protected(d, session, rel)
+        super::hooks::is_protected(d, session, rel) || deny_hit(policy.as_ref(), rel)
     })
+}
+
+/// The delegation denylist's paths: the policy's when it has one, and the built-in secret
+/// globs always (a policy can only add to them here).
+fn deny_hit(policy: Option<&crate::delegation::Policy>, rel: &str) -> bool {
+    let lower = crate::delegation::normalize_path(rel)
+        .unwrap_or_else(|| rel.to_string())
+        .to_lowercase();
+    crate::delegation::DEFAULT_DENY_PATHS
+        .iter()
+        .any(|g| crate::glob::matches(g, &lower))
+        || policy.is_some_and(|p| p.denied_path(rel).is_some())
 }
 
 /// The `send_private` tool: every check before anything private is sent, then one sealed
@@ -505,6 +529,29 @@ mod tests {
             .starts_with("cannot read body_file: "));
         let denied = open_confined(&repo, &state, "secret.txt", &|rel| rel == "secret.txt");
         assert_eq!(denied.unwrap_err(), PROTECTED);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn body_file_refuses_secret_globs_and_empty_paths() {
+        for rel in [
+            ".env",
+            "config/.env.local",
+            "certs/server.PEM",
+            ".git/config",
+            "a/secrets/x",
+        ] {
+            assert!(deny_hit(None, rel), "{rel}");
+        }
+        assert!(!deny_hit(None, "src/notes.txt"));
+        let (base, repo, state) = body_file_dirs("empty");
+        for f in ["", ".", "./", "x/.."] {
+            let e = open_confined(&repo, &state, f, &|_| false).unwrap_err();
+            assert!(
+                e == NO_FILE || e.contains("relative to the repository"),
+                "{f:?}: {e}"
+            );
+        }
         std::fs::remove_dir_all(&base).unwrap();
     }
 

@@ -123,8 +123,10 @@ text), optional `ttl_seconds`, optional `burn`. Checks, in order, all before any
    - an absolute path or any `..` component -> `body_file must be a path relative to the repository`;
    - joined to the repository root and canonicalized (symlinks resolved), it must stay under the canonical root,
      else `body_file is outside the repository`;
-   - anything under the canonical daemon directory (key, pins, hook token) or matching the daemon's `protected`
-     globs -> `body_file is a protected file`;
+   - an empty path, or one that normalizes to empty or `.` -> `body_file must name a file in the repository`;
+   - anything under the canonical daemon directory (key, pins, hook token), matching the daemon's `protected`
+     globs, or matching the delegation denylist's paths (the policy's `denied_path` when a policy is configured,
+     and `delegation::DEFAULT_DENY_PATHS` always, lowercase glob match) -> `body_file is a protected file`;
    - only a regular file (checked before opening, then opened `O_NOFOLLOW|O_NONBLOCK` and checked again), else
      `body_file is not a regular file`; the length is checked from the metadata and the read is capped at
      `MAX_BODY + 1` bytes;
