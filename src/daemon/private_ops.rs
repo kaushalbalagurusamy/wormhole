@@ -361,6 +361,8 @@ pub(super) async fn send(
             ct: private::seal(&d.private_key, p, &plain)?,
         });
     }
+    // The connection may have moved to another hub while the keys were fetched.
+    need_private(d)?;
     let v = d
         .request(
             Request::SendPrivate {
