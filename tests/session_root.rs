@@ -96,3 +96,22 @@ async fn refused_edit_leaves_no_lease_behind() {
     let ls = b_leases(&n).await;
     assert!(ls.is_empty(), "refused edit left B holding {ls:?}");
 }
+
+#[tokio::test]
+async fn refused_edit_in_a_nested_worktree_leaves_no_lease_behind() {
+    let n = net(Opts {
+        protected: vec!["**/.env*".into()],
+        ..Opts::default()
+    })
+    .await;
+    hook(&n.a, session_start(SA, &n.repo_a)).await;
+    hook(&n.b, session_start(SB, &n.repo_b)).await;
+    tool(&n.a, SA, "lease", json!({"scope": ".env"}))
+        .await
+        .unwrap();
+    add_worktree(&n.repo_b, &n.repo_b.join(".worktrees/f"), "f");
+    write(n.repo_b.join(".worktrees/f/.env"), "x").unwrap();
+    expect_deny(&n, &n.repo_b, ".worktrees/f/.env").await;
+    let ls = b_leases(&n).await;
+    assert!(ls.is_empty(), "refused edit left B holding {ls:?}");
+}
