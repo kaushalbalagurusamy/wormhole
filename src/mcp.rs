@@ -59,6 +59,7 @@ fn tools() -> Value {
                 "kind": {"type": "string", "description": "msg, request, ack or result"},
                 "task_id": {"type": "string"},
                 "limit": {"type": "integer", "description": "At most this many entries (default 50, at most 200)"},
+                "full": {"type": "boolean", "description": "Show each entry's whole text instead of cutting long parts at 1500 characters"},
             }),
             &[]
         ),
