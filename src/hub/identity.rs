@@ -84,10 +84,6 @@ pub fn parse_static(claim: &str) -> Option<Peer> {
 /// Most `tailscale whois` processes the hub runs at once; further lookups wait.
 pub const WHOIS_LIMIT: usize = 4;
 
-pub(crate) fn canonical_ip(addr: SocketAddr) -> IpAddr {
-    addr.ip().to_canonical()
-}
-
 /// Resolves peers for the hub. whois runs once per new connection or request and is not
 /// cached, so a reassigned tailnet address is never mapped to its previous owner. At most
 /// `WHOIS_LIMIT` run at once, so requests cannot make the hub spawn processes without bound.
@@ -118,7 +114,7 @@ impl Identifier {
     }
 
     async fn resolve(&self, peer: SocketAddr, static_claim: Option<&str>) -> Option<Peer> {
-        let ip = canonical_ip(peer);
+        let ip = peer.ip().to_canonical();
         match &self.cfg {
             IdentityConfig::Static => {
                 if !ip.is_loopback() {
