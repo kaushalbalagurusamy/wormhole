@@ -178,11 +178,29 @@ pub struct HubHandle {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RemoteAddr(pub SocketAddr);
 
-impl
-    axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, tokio::net::TcpListener>>
+/// The plain listener, with no-delay on each accepted socket: hook requests are small
+/// request/reply frames that Nagle would hold back waiting for an ACK.
+struct NoDelay(tokio::net::TcpListener);
+
+impl axum::serve::Listener for NoDelay {
+    type Io = tokio::net::TcpStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        let (io, addr) = axum::serve::Listener::accept(&mut self.0).await;
+        let _ = io.set_nodelay(true);
+        (io, addr)
+    }
+
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.0.local_addr()
+    }
+}
+
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, NoDelay>>
     for RemoteAddr
 {
-    fn connect_info(stream: axum::serve::IncomingStream<'_, tokio::net::TcpListener>) -> Self {
+    fn connect_info(stream: axum::serve::IncomingStream<'_, NoDelay>) -> Self {
         RemoteAddr(*stream.remote_addr())
     }
 }
@@ -269,7 +287,7 @@ pub async fn start(cfg: HubConfig) -> Result<HubHandle, String> {
     let server = match tls {
         None => tokio::spawn(async move {
             let _ = axum::serve(
-                listener,
+                NoDelay(listener),
                 app.into_make_service_with_connect_info::<RemoteAddr>(),
             )
             .await;
