@@ -39,7 +39,7 @@ Requirement (owner, verbatim): "private logs that are encrypted in wire and at r
 - **Publishing.** A daemon sends `KeyPublish {public}` after `Welcome`. The hub stores `(user, machine, public, first_seen)` under the whois identity, never under a claimed one. `Keys {to}` takes the target and returns each `user@machine` it resolves to with its key; for `session:<id>` that is the one bound machine, which only the hub knows (`store.rs:399`).
 - **Pinning: trust on first use, with owner-visible fingerprints.** Each daemon pins every `user@machine` key it uses, as sender or recipient, in a local file. A changed key refuses the send, or the open, until the owner runs `wormhole keys accept <login>@<machine>`. `wormhole keys` prints fingerprints for comparing out of band. A send that seals for a machine pinned for the first time says so in its reply. The mismatch stop is the only check on the directory.
 - **Rotation and revocation.** `wormhole keys rotate` makes a new pair and publishes it; undelivered items for the old key are dropped and their senders told. The hub is not told when a node leaves the tailnet, so revoking is explicit: `wormhole hub revoke-key <login>@<machine>` on the hub host deletes the key row and its undelivered items.
-- **Sealing.** The body is sealed once per recipient machine with an authenticated box (sender static key, recipient static key, random nonce). No shared content key, so one recipient cannot forge to another. A header `{id, from, to, expires}` is bound to the ciphertext (`id` is random and made by the sender, `expires` an absolute time; the hub's sequence number is only the handle), as associated data if the cipher takes it and otherwise inside the sealed plaintext, and the recipient daemon rejects a mismatch with the hub's envelope.
+- **Sealing.** The body is sealed once per recipient machine with an authenticated box (sender static key, recipient static key, random nonce). No shared content key, so one recipient cannot forge to another. A header `{id, from, to, expires}` is bound to the ciphertext (`id` is random and made by the sender, `expires` an absolute time; the hub's sequence number is only the handle), inside the sealed plaintext, because the chosen box takes no associated data (section 5). The recipient daemon rejects a mismatch with the hub's envelope.
 - **Recipients are fixed at send.** This is the one place the lane departs from ADR 0005:
 
 | Address | Sealed for | ADR 0005 behaviour that does not apply |
@@ -89,7 +89,13 @@ Errors, all refusing before anything leaves the machine:
 - **`age` 0.12.1** does multi-recipient natively but has no sender authentication; audit status not verified.
 - **Bare `x25519-dalek` 3.0.0 + `chacha20poly1305` 0.11.0** means our own construction.
 
-Versions are from crates.io today. Not verified: whether 0.9.1's box accepts associated data, and that the audit's findings still hold two minor versions on.
+Versions are from crates.io today.
+
+**Settled 2026-11-29 (slice 1 build):**
+- **Associated data: not supported.** 0.9.1's `CryptoBox` doc says so, and `crypto_secretbox` 0.1.1's `encrypt_in_place_detached` returns `aead::Error` for non-empty associated data. The header therefore goes inside the sealed plaintext, and the recipient compares it with the hub's envelope. That comparison is required, not optional: a static-key box derives the same key in both directions, so without it the hub could hand A's item to B back to A as if B sent it.
+- **Audit: Cure53, 2022, of version 0.7.1**, "with no significant findings" (README of 0.9.1). 0.9.x is not covered. Since 0.7.1 the symmetric layer moved to `crypto_secretbox` 0.1, `x25519-dalek` was replaced by `curve25519-dalek` 4, and `ChaChaBox` changed incompatibly in 0.9.0 to match libsodium.
+- **Construction: `SalsaBox`** (X25519 + XSalsa20Poly1305), the original NaCl `crypto_box` and the one the audit and libsodium share. `ChaChaBox` is not used, since it changed incompatibly in 0.9.0.
+- **Lock:** `crypto_box` 0.9.1's checksum in `Cargo.lock` equals the sha256 of the crates.io tarball (`16182b4f…f009`). `curve25519-dalek` resolves to 4.1.3, the first release without RUSTSEC-2024-0344. OSV lists no advisory for `crypto_box`, `crypto_secretbox`, `salsa20` or `poly1305`. 0.10.0 is still a pre-release (`0.10.0-pre.0`), so it is not used.
 
 ## 6. Slices
 
