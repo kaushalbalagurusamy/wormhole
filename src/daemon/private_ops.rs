@@ -10,7 +10,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const NEED_HUB: &str = "private messages need a newer hub (no \"private\" capability)";
+pub(super) const NEED_HUB: &str = "private messages need a newer hub (no \"private\" capability)";
 const MAX_TTL_SECS: u64 = 604_800;
 
 fn need_private(d: &Daemon) -> Result<(), String> {

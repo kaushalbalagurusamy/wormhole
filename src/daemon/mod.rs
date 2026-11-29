@@ -33,7 +33,7 @@ pub struct PrivateConfig {
     pub first_key: FirstKey,
     /// Expiry of a sent item when the sender gives none.
     pub ttl: Duration,
-    /// Delete an item at the hub once this machine has read it (the sender may override).
+    /// Whether items this machine sends are deleted at the hub once read (a send may override).
     pub burn: bool,
     /// Write a read item to a 0600 file and return its path instead of the text.
     pub file_out: bool,

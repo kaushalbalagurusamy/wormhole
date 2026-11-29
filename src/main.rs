@@ -98,7 +98,8 @@ enum Cmd {
         /// Default expiry of a private message sent from this machine.
         #[arg(long, default_value_t = 86_400)]
         private_ttl_secs: u64,
-        /// Keep private items at the hub after this machine reads them (until they expire).
+        /// Private items sent from this machine stay at the hub after they are read, until
+        /// they expire (a send's `burn` argument overrides).
         #[arg(long)]
         private_keep_after_read: bool,
         /// Return a read private item's text instead of writing it to a 0600 file.

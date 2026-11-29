@@ -300,6 +300,11 @@ async fn tool(d: &Daemon, session: &str, name: &str, args: &Value) -> Result<Str
     if name == "log" && !d.link.team_log.load(std::sync::atomic::Ordering::SeqCst) {
         return Err("this wormhole hub does not support the team log".into());
     }
+    if matches!(name, "send_private" | "read_private")
+        && !d.link.private.load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return Err(super::private_ops::NEED_HUB.into());
+    }
     let deadline = Instant::now() + Duration::from_secs(5);
     d.hello(session, deadline).await.map_err(hub_err)?;
     let req = |r: Request| d.request(r, deadline);
