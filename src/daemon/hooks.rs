@@ -68,7 +68,7 @@ fn refusal(reason: &str) -> Value {
     json!({"hookSpecificOutput": {
         "hookEventName": "PreToolUse",
         "permissionDecision": "deny",
-        "permissionDecisionReason": format!("[wormhole] {reason} The edit was refused so a protected path cannot be bypassed; retry with a smaller change."),
+        "permissionDecisionReason": format!("[wormhole] {reason} The tool call was refused so a protected path cannot be bypassed; retry with a smaller change."),
     }})
 }
 
