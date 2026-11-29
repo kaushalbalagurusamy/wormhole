@@ -147,7 +147,12 @@ pub(crate) fn notice_from(
     Notice {
         seq,
         ts,
-        block: text::block(tag, &attrs, body),
+        block: if tag == "wormhole-message" {
+            // The msg arm already shortened the body to fit, with a pointer to the rest.
+            text::block_max(tag, &attrs, body, text::MAX_MESSAGE)
+        } else {
+            text::block(tag, &attrs, body)
+        },
         meta: meta
             .iter()
             .map(|(k, v)| (k.clone(), text::attr(v)))
@@ -207,11 +212,24 @@ impl State {
                     Some(Target::User(u)) => format!("user {}", one(u)),
                     _ => "everyone".to_string(),
                 };
-                let body = format!(
-                    "Message from session {from} ({user}@{machine}) to {}:\n{}",
-                    to_desc,
-                    s("body")
+                let raw = s("body");
+                let mut body = format!(
+                    "Message from session {from} ({user}@{machine}) to {}:\n",
+                    to_desc
                 );
+                let head = body.len();
+                body.push_str(&raw);
+                if text::fit(&body, text::MAX_MESSAGE).len() < body.len() {
+                    // Room for the daemon line below, which is under 300 characters.
+                    body.truncate(text::fit(&body, text::MAX_MESSAGE - 300).len());
+                    let shown = body.get(head..).unwrap_or("").chars().count();
+                    body.push_str(&format!(
+                        "\n[wormhole] Message shortened: {shown} of {} characters shown. Full text: call wormhole_log with since={}, limit=1 and full=true (the entry with seq {}).",
+                        raw.chars().count(),
+                        e.seq.saturating_sub(1),
+                        e.seq
+                    ));
+                }
                 // Where the sender aimed it and whether that is this session: a session target
                 // reaches only its session, a user target every session of this user.
                 let (to_attr, for_you) = match &to {
@@ -359,6 +377,43 @@ impl State {
             _ => {}
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn deliver(body: &str) -> String {
+        let mut st = State::default();
+        st.sess("bob-s");
+        st.apply(&Event {
+            seq: 42,
+            ts: 0,
+            kind: "msg".into(),
+            user: "alice".into(),
+            machine: "ma".into(),
+            session: "alice-s".into(),
+            data: json!({"to": {"kind": "session", "id": "bob-s"}, "body": body}),
+        });
+        let n = st.sess("bob-s").inbox.pop_front().expect("delivered");
+        n.block
+    }
+
+    #[test]
+    fn a_long_message_arrives_whole_and_an_escaped_one_points_at_the_rest() {
+        let b = deliver(&"a".repeat(4096));
+        assert!(
+            b.contains(&"a".repeat(4096)) && !b.contains("truncated") && !b.contains("shortened")
+        );
+        let b = deliver(&format!("{}END", "<".repeat(4096)));
+        assert!(
+            b.ends_with("(the entry with seq 42).\n</wormhole-message>"),
+            "{b}"
+        );
+        assert!(b.contains("Message shortened") && b.contains("since=41, limit=1 and full=true"));
+        assert!(!b.contains("END") && !b.contains("truncated"));
+        assert!(b.chars().count() < text::MAX_CONTEXT - text::PREAMBLE.len() - 100);
     }
 }
 
