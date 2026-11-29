@@ -155,7 +155,8 @@ async fn nested_worktree_edit_uses_worktree_relative_path() {
     let r = hook(&n.b, edit(SB, &n.repo_b, &file)).await;
     assert!(warning(&r).contains(SA), "{r}");
 
-    // A free path in the nested worktree is leased under its worktree-relative scope.
+    // A free path in the nested worktree is leased under its worktree-relative scope, and
+    // under its session-root spelling too (the root spelling is always checked).
     let free = wt.join("src/free.rs");
     let r = hook(&n.b, edit(SB, &n.repo_b, &free)).await;
     assert_eq!(warning(&r).trim(), "", "{r}");
@@ -166,8 +167,8 @@ async fn nested_worktree_edit_uses_worktree_relative_path() {
         "{ls:?}"
     );
     assert!(
-        !ls.iter()
-            .any(|(_, _, scope)| scope.starts_with(".worktrees")),
+        ls.iter()
+            .any(|(s, _, scope)| s == SB && scope == ".worktrees/f/src/free.rs"),
         "{ls:?}"
     );
 }
@@ -367,17 +368,22 @@ async fn git_file_naming_an_admin_dir_inside_the_tree_is_refused() {
 }
 
 #[tokio::test]
-async fn git_file_naming_a_registered_admin_dir_is_accepted() {
-    // A real nested worktree registered under the repository's `worktrees/` is accepted,
-    // so its path is worktree-relative and not under the protected `vendor/**`.
+async fn real_nested_worktree_does_not_escape_a_protected_parent_glob() {
+    // A real and a forged registration look the same on disk, so a path stays protected
+    // under its session-root spelling (`vendor/real/src/lib.rs`) even inside a registered
+    // worktree. The worktree-relative scope is leased too, only adding checks.
     let n = protected_vendor().await;
     let wt = add_worktree(&n.repo_b, &n.repo_b.join("vendor/real"), "real");
     let r = hook(&n.b, edit(SB, &n.repo_b, &wt.join("src/lib.rs"))).await;
-    assert_ne!(decision(&r).as_deref(), Some("deny"), "{r}");
-    let ls = leases(&n).await;
-    assert!(
-        ls.iter()
-            .any(|(s, _, scope)| s == SB && scope == "src/lib.rs"),
-        "{ls:?}"
-    );
+    assert_eq!(decision(&r).as_deref(), Some("deny"), "{r}");
+    assert!(warning(&r).contains(SA), "{r}");
+}
+
+#[tokio::test]
+async fn nested_worktree_edit_takes_both_spellings() {
+    // Unprotected: the edit is checked under the worktree path and the session-root path.
+    let n = held_by_a(Opts::default(), ".worktrees/f/src/held.rs").await;
+    let wt = add_worktree(&n.repo_b, &n.repo_b.join(".worktrees/f"), "f");
+    let r = hook(&n.b, edit(SB, &n.repo_b, &wt.join("src/held.rs"))).await;
+    assert!(warning(&r).contains(SA), "{r}");
 }
