@@ -7,7 +7,7 @@ use crate::text;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 /// Most notices kept per session; older ones are dropped and counted.
@@ -15,6 +15,8 @@ const INBOX_MAX: usize = 100;
 /// An undelivered message older than this stops holding back the hub cursor, so a session
 /// that vanished without ending cannot pin replay forever.
 const HOLD_CURSOR_MS: u64 = 24 * 3600 * 1000;
+/// How long after its last sign of life a seen session still counts as live.
+const LIVE_IDLE: Duration = Duration::from_secs(1800);
 
 pub(crate) struct Notice {
     pub seq: u64,
@@ -55,6 +57,8 @@ pub(crate) struct Sess {
     pub inbox: VecDeque<Notice>,
     pub dropped: usize,
     pub subs: Vec<mpsc::UnboundedSender<Value>>,
+    /// Set once the session itself showed up (hook, tool call or attach), not just mail for it.
+    pub seen: bool,
 }
 
 impl Sess {
@@ -71,7 +75,19 @@ impl Sess {
             inbox: VecDeque::new(),
             dropped: 0,
             subs: Vec::new(),
+            seen: false,
         }
+    }
+
+    /// Record that the session itself just showed a sign of life.
+    pub fn touch(&mut self) {
+        self.last_active = Instant::now();
+        self.seen = true;
+    }
+
+    /// True while at least one attached channel is still open.
+    fn has_sub(&self) -> bool {
+        self.subs.iter().any(|x| !x.is_closed())
     }
 
     pub fn notify(&mut self, n: Notice) {
@@ -157,6 +173,23 @@ impl State {
             .map(|n| n.seq.saturating_sub(1))
             .min();
         Some(oldest.map_or(last, |o| o.min(last)))
+    }
+
+    /// Sessions to keep present at the hub: seen and recently active, or with a channel attached.
+    pub fn live_ids(&self) -> Vec<String> {
+        self.sessions
+            .iter()
+            .filter(|(_, s)| (s.seen && s.last_active.elapsed() < LIVE_IDLE) || s.has_sub())
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// Forget sessions with no channel attached and no sign of life for longer than `max_idle`.
+    pub fn prune_stale(&mut self, max_idle: Duration) {
+        self.sessions.retain(|_, s| {
+            s.subs.retain(|x| !x.is_closed());
+            !s.subs.is_empty() || s.last_active.elapsed() <= max_idle
+        });
     }
 
     pub fn sess(&mut self, id: &str) -> &mut Sess {
@@ -364,3 +397,7 @@ impl State {
         true
     }
 }
+
+#[cfg(test)]
+#[path = "state_lifecycle_tests.rs"]
+mod lifecycle_tests;

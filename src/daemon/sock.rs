@@ -200,7 +200,9 @@ async fn op(d: &Daemon, req: &Value, tx: &mpsc::UnboundedSender<Value>) -> Resul
             let session = session_arg(req)?;
             let sub = tx.clone();
             let mut st = d.st.lock().unwrap();
-            st.sess(session).subs.push(sub);
+            let s = st.sess(session);
+            s.subs.push(sub);
+            s.touch();
             Ok(json!({}))
         }
         "revoke" => {
@@ -212,8 +214,11 @@ async fn op(d: &Daemon, req: &Value, tx: &mpsc::UnboundedSender<Value>) -> Resul
         }
         "tool" => {
             let session = session_arg(req)?;
-            if !d.st.lock().unwrap().sessions.contains_key(session) {
-                return Err("unknown session: no hook has run for it on this machine".into());
+            match d.st.lock().unwrap().sessions.get_mut(session) {
+                Some(s) => s.touch(),
+                None => {
+                    return Err("unknown session: no hook has run for it on this machine".into())
+                }
             }
             let text = tool(d, session, req["name"].as_str().unwrap_or(""), &req["args"]).await?;
             Ok(json!({"text": text}))
