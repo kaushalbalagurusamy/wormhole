@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 /// Most sessions kept, most recently active first.
 const MAX_SESSIONS: usize = 256;
+/// Most notices restored per session, as the daemon's own inbox cap (`state::INBOX_MAX`).
+const MAX_INBOX: usize = 100;
 
 pub(crate) fn path(dir: &Path) -> PathBuf {
     dir.join("inbox-snapshot.json")
@@ -25,7 +27,7 @@ fn notice_value(n: &Notice) -> Value {
     json!({"seq": n.seq, "ts": n.ts, "block": n.block, "meta": n.meta, "msg_seq": n.msg_seq})
 }
 
-fn to_json(st: &State) -> Value {
+fn to_json(st: &State, budget: usize) -> Value {
     let mut sessions: Vec<(&String, &super::state::Sess)> = st.sessions.iter().collect();
     sessions.sort_by_key(|(_, s)| s.last_active.elapsed());
     sessions.truncate(MAX_SESSIONS);
@@ -46,7 +48,7 @@ fn to_json(st: &State) -> Value {
                 .map(|(k, v)| k.len() + v.len() + 8)
                 .sum::<usize>()
             + 64;
-        if used > MAX_BYTES / 2 {
+        if used > budget {
             break;
         }
         keep.insert((i, j));
@@ -77,10 +79,18 @@ fn to_json(st: &State) -> Value {
 /// Write the snapshot (mode 0600, via a temporary file and a rename).
 pub(crate) fn save(st: &State, dir: &Path) -> Result<(), String> {
     use std::io::Write;
-    let body = to_json(st).to_string();
-    if body.len() > MAX_BYTES {
-        return Err("inbox snapshot too large".into());
-    }
+    // JSON escaping can outgrow the estimate; trim harder rather than lose everything.
+    let mut budget = MAX_BYTES / 2;
+    let body = loop {
+        let body = to_json(st, budget).to_string();
+        if body.len() <= MAX_BYTES {
+            break body;
+        }
+        if budget == 0 {
+            return Err("inbox snapshot too large".into());
+        }
+        budget /= 4;
+    };
     let tmp = dir.join("inbox-snapshot.json.tmp");
     let _ = std::fs::remove_file(&tmp);
     let mut f = std::fs::OpenOptions::new()
@@ -153,6 +163,9 @@ fn from_json(v: &Value) -> State {
             let (Some(seq), Some(block)) = (n["seq"].as_u64(), n["block"].as_str()) else {
                 continue;
             };
+            if sess.inbox.len() >= MAX_INBOX {
+                break;
+            }
             // Dedup by seq: the same event can sit in an inbox more than once only as distinct blocks.
             if sess.inbox.iter().any(|o| o.seq == seq && o.block == block) {
                 continue;
@@ -272,6 +285,26 @@ mod tests {
             .collect();
         assert!(seqs.contains(&2000), "newest kept");
         assert!(!seqs.contains(&1), "oldest dropped");
+    }
+
+    #[test]
+    fn escaping_heavy_text_is_trimmed_not_lost() {
+        let d = dir();
+        let mut st = State::default();
+        // Control characters cost six bytes each once JSON-escaped.
+        let ugly = "\u{1}".repeat(1900);
+        for i in 0..2000u64 {
+            let mut m = n(i + 1, "x");
+            m.block = ugly.clone();
+            st.sess(&format!("s{}", i % 40)).inbox.push_back(m);
+        }
+        save(&st, &d).unwrap();
+        let back = load(&d);
+        assert_eq!(back.sessions.len(), 40);
+        assert!(back
+            .sessions
+            .values()
+            .any(|s| s.inbox.iter().any(|n| n.seq == 2000)));
     }
 
     #[test]
