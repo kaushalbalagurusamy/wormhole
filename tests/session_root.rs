@@ -132,9 +132,9 @@ async fn protected_path_the_hub_cannot_lease_is_refused() {
 }
 
 #[tokio::test]
-async fn hook_cwd_in_a_separate_nested_repository_moves_the_session() {
+async fn planted_nested_repository_does_not_move_the_session() {
     let n = setup().await;
-    // A nested repository with its own git dir (a vendored clone), not a worktree of this one.
+    // A nested repository with its own git dir and config, as `git init` would leave it.
     let sub = n.repo_b.join("secrets");
     create_dir_all(sub.join(".git")).unwrap();
     write(sub.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
@@ -143,6 +143,84 @@ async fn hook_cwd_in_a_separate_nested_repository_moves_the_session() {
         "[remote \"origin\"]\n\turl = git@example.com:team/vendored.git\n",
     )
     .unwrap();
-    let r = hook(&n.b, pre_edit(SB, &sub, "k")).await;
-    assert_eq!(decision(&r), None, "{r}");
+    expect_deny(&n, &sub, "k").await;
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let ok = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .stdout(std::process::Stdio::null())
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "git {args:?}");
+}
+
+/// B's checkout as a real git repository with a submodule at `vendor/sub`, whose git dir is
+/// `.git/modules/sub`; `.gitmodules` is staged only when `staged`.
+async fn with_submodule(staged: bool) -> (Net, std::path::PathBuf) {
+    let n = net(Opts::default()).await;
+    hook(&n.b, session_start(SB, &n.repo_b)).await;
+    git(&n.repo_b, &["init", "-q"]);
+    let sub = n.repo_b.join("vendor/sub");
+    let module = n.repo_b.join(".git/modules/sub");
+    create_dir_all(n.repo_b.join(".git/modules")).unwrap();
+    git(
+        &n.repo_b,
+        &[
+            "init",
+            "-q",
+            "--separate-git-dir",
+            module.to_str().unwrap(),
+            sub.to_str().unwrap(),
+        ],
+    );
+    create_dir_all(sub.join("src")).unwrap();
+    write(sub.join("src/lib.rs"), "x").unwrap();
+    write(
+        n.repo_b.join(".gitmodules"),
+        "[submodule \"sub\"]\n\tpath = vendor/sub\n\turl = git@example.com:team/sub.git\n",
+    )
+    .unwrap();
+    if staged {
+        git(&n.repo_b, &["add", ".gitmodules"]);
+    }
+    (n, sub)
+}
+
+async fn b_lease_repos(n: &Net) -> Vec<(String, String)> {
+    api_state(&n.hub).await["leases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|l| l["session"] == SB)
+        .map(|l| {
+            (
+                l["repo"].as_str().unwrap().to_string(),
+                l["scope"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn hook_cwd_in_a_registered_submodule_moves_the_session() {
+    let (n, sub) = with_submodule(true).await;
+    hook(&n.b, pre_edit(SB, &sub, "src/lib.rs")).await;
+    let ls = b_lease_repos(&n).await;
+    assert_eq!(
+        ls,
+        [("example.com/team/sub".to_string(), "src/lib.rs".to_string())]
+    );
+}
+
+#[tokio::test]
+async fn untracked_gitmodules_does_not_move_the_session() {
+    let (n, sub) = with_submodule(false).await;
+    hook(&n.b, pre_edit(SB, &sub, "src/lib.rs")).await;
+    let ls = b_lease_repos(&n).await;
+    assert_eq!(ls, [(proj_id(), "vendor/sub/src/lib.rs".to_string())]);
 }
