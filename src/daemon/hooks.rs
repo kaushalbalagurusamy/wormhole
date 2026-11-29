@@ -263,7 +263,8 @@ async fn ensure_session(d: &Daemon, session: &str, cwd: Option<&Path>, deadline:
 /// The session's repository for a hook from `cwd`. Once known, its root and id stay fixed
 /// while the cwd is under that root or in no repository: a `.git` or git config written
 /// beneath the root must not re-root the session or change its id. Only the branch is
-/// re-read. A cwd in another checkout or repository moves the session as before.
+/// re-read, with no exception for nested repositories or submodules. Only a cwd in a
+/// repository outside the root moves the session, as before.
 fn pinned(
     cur: Option<&repo::RepoInfo>,
     cwd: &Path,
