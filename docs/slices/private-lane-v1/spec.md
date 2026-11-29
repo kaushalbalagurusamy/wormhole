@@ -93,7 +93,7 @@ Every key the daemon uses, as sender (recipient keys) or as reader (sender key),
   - `id` is 32 lowercase hex; `expires` is after now and at most now + 7 days + 5 minutes
     (`expiry must be within 7 days`);
   - 1 to 16 items (`a private send needs 1 to 16 machines`), distinct machines, each `ct` lowercase hex of at most
-    `MAX_PRIVATE_CT = 2 * (MAX_BODY + 1024)` characters (`private ciphertext too large`);
+    `MAX_PRIVATE_CT = 2 * (6 * MAX_BODY + 1024)` (a body JSON-escapes to at most six bytes per byte) characters (`private ciphertext too large`);
   - every item's machine has a key row for the recipient user (the session's bound owner user, or `u`); for
     `Session`, exactly one item, for the bound machine (`items must be sealed for the recipient's machines`).
 - Store: one `private_items` row per item: `(seq, id, ts, from_session, from_user, from_machine, from_public,

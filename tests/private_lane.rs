@@ -566,7 +566,7 @@ async fn the_hub_checks_what_it_stores() {
             .req(req(
                 to_bob.clone(),
                 exp,
-                json!([{"machine": "machine-b", "ct": "ab".repeat(5200)}])
+                json!([{"machine": "machine-b", "ct": "ab".repeat(25_700)}])
             ))
             .await
             .unwrap_err(),
@@ -1277,4 +1277,21 @@ async fn a_policy_cannot_drop_the_default_deny_paths_for_body_file() {
         }
         a.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn a_full_size_body_of_escaped_characters_still_fits() {
+    let p = setup().await;
+    let body = "\u{1}\"\n".repeat(4096 / 3);
+    let seq = item(
+        &send_priv(&p.a, "sa", json!({"to": "user:bob", "body": body}))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        read_priv(&p.b, "sb", json!({"id": seq, "inline": true}))
+            .await
+            .unwrap(),
+        format!("Private item {seq} from alice@machine-a:\n{body}")
+    );
 }

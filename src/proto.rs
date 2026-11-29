@@ -29,8 +29,9 @@ pub const CAP_UPDATE: &str = "update";
 /// The hub keeps public keys and relays sealed private items (ADR 0006). A daemon sends the
 /// private requests only on a connection whose `Welcome` listed it.
 pub const CAP_PRIVATE: &str = "private";
-/// Longest private ciphertext item, in hex characters.
-pub const MAX_PRIVATE_CT: usize = 2 * (MAX_BODY + 1024);
+/// Longest private ciphertext item, in hex characters: a `MAX_BODY` body JSON-escaped (at most
+/// six bytes per byte) plus the header, hex-encoded. 16 of them still fit in `MAX_FRAME`.
+pub const MAX_PRIVATE_CT: usize = 2 * (6 * MAX_BODY + 1024);
 
 /// Header a daemon uses to claim an identity when the hub runs with static identity.
 pub const STATIC_ID_HEADER: &str = "x-wormhole-static-identity";
