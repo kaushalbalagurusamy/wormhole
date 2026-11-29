@@ -489,6 +489,16 @@ async fn lease_check(
     if !in_repo {
         return (json!({}), false);
     }
+    if in_git_dir(d, session, input) {
+        return (
+            json!({"hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": GIT_DIR,
+            }}),
+            false,
+        );
+    }
     let ti = &input["tool_input"];
     // A path over 4 KiB reaches here blanked by `shrink`.
     let blank = ti["file_path"]
@@ -568,6 +578,46 @@ fn context_of(v: &Value) -> &str {
     v["hookSpecificOutput"]["additionalContext"]
         .as_str()
         .unwrap_or("")
+}
+
+const GIT_DIR: &str = "[wormhole] Edits inside a .git directory, or to a .git file, are refused: git's own files decide which repository and worktree a path belongs to. Ask the user to make this change.";
+
+/// Does the edited path, as written or with its existing part resolved through symlinks,
+/// have a `.git` component (in any case)?
+fn in_git_dir(d: &Daemon, session: &str, input: &Value) -> bool {
+    let ti = &input["tool_input"];
+    let Some(file) = ti["file_path"]
+        .as_str()
+        .or_else(|| ti["notebook_path"].as_str())
+        .filter(|f| !f.is_empty())
+    else {
+        return false;
+    };
+    let Some(cwd) =
+        d.st.lock()
+            .unwrap()
+            .sessions
+            .get(session)
+            .and_then(|s| s.cwd.clone())
+    else {
+        return false;
+    };
+    let git = |p: &Path| {
+        p.components()
+            .any(|c| c.as_os_str().eq_ignore_ascii_case(".git"))
+    };
+    let full = cwd.join(file);
+    let mut cur = full.as_path();
+    let near = loop {
+        if let Ok(c) = std::fs::canonicalize(cur) {
+            break Some(c);
+        }
+        match cur.parent() {
+            Some(p) => cur = p,
+            None => break None,
+        }
+    };
+    git(&full) || near.is_some_and(|c| git(&c))
 }
 
 /// The edited file relative to the session's own (canonical) root, when it lies under it.
