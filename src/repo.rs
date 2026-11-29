@@ -1,5 +1,5 @@
 //! Map local paths to a repository id shared across machines, and to repo-relative paths.
-//! Reads `.git` directly; does not run git.
+//! Reads `.git` directly; runs git only to read a committed `.gitmodules`.
 
 use std::path::{Path, PathBuf};
 
@@ -67,7 +67,7 @@ fn git_dir(dotgit: &Path) -> Option<PathBuf> {
 
 /// The canonical common git dir of the session's own checkout at `root`: its `.git`
 /// directory, or for a linked worktree the dir its admin dir's `commondir` names.
-pub(crate) fn session_common_dir(root: &Path) -> Option<PathBuf> {
+fn session_common_dir(root: &Path) -> Option<PathBuf> {
     let dotgit = root.join(".git");
     let gitdir = git_dir(&dotgit)?;
     let common = if dotgit.is_dir() {
@@ -107,6 +107,80 @@ pub fn registered_worktree_of(wt: &Path, root: &Path) -> bool {
             .and_then(canon)
     };
     read("commondir") == Some(common.clone()) && read("gitdir") == canon(dotgit)
+}
+
+/// The repository id of the submodule checked out at `sub` inside the checkout at `root`,
+/// when the staged or committed `.gitmodules` of `root` names it at that path and its git
+/// dir is that submodule's own `<common>/modules/<name>`. The id comes from that
+/// `.gitmodules` url, never from a config file; a working-tree-only `.gitmodules` does not count.
+pub fn registered_submodule(root: &Path, parent_id: &str, sub: &Path) -> Option<String> {
+    let canon = |p: &Path| std::fs::canonicalize(p).ok();
+    let (croot, csub) = (canon(root)?, canon(sub)?);
+    let path = csub.strip_prefix(&croot).ok()?.to_str()?.to_string();
+    let (common, gitdir) = (session_common_dir(root)?, session_common_dir(sub)?);
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(["--no-optional-locks", "-c", "core.fsmonitor=false", "-C"])
+            .arg(&croot)
+            .args(args)
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    for blob in [":.gitmodules", "HEAD:.gitmodules"] {
+        let Some(paths) = git(&[
+            "config",
+            "--blob",
+            blob,
+            "--get-regexp",
+            r"^submodule\..*\.path$",
+        ]) else {
+            continue;
+        };
+        for line in paths.lines() {
+            let Some((key, p)) = line.split_once(' ') else {
+                continue;
+            };
+            let Some(name) = key
+                .strip_prefix("submodule.")
+                .and_then(|k| k.strip_suffix(".path"))
+            else {
+                continue;
+            };
+            if p != path || canon(&common.join("modules").join(name)) != Some(gitdir.clone()) {
+                continue;
+            }
+            let url = git(&[
+                "config",
+                "--blob",
+                blob,
+                "--get",
+                &format!("submodule.{name}.url"),
+            ])?;
+            let url = url.trim();
+            if !(url.starts_with("./") || url.starts_with("../")) {
+                return Some(normalize_remote(url));
+            }
+            // A relative url is relative to the parent's remote.
+            let mut parts: Vec<&str> = parent_id.split('/').collect();
+            for seg in url.split('/') {
+                match seg {
+                    "." | "" => {}
+                    ".." => {
+                        parts.pop();
+                    }
+                    s => parts.push(s),
+                }
+            }
+            return Some(normalize_remote(&format!("https://{}", parts.join("/"))));
+        }
+    }
+    None
 }
 
 /// `key` in `[section]` of a git config file, compared as git does: section and key names
@@ -296,6 +370,49 @@ mod tests {
         assert_eq!(relative(root, cwd, "../../etc/passwd"), None);
         assert_eq!(relative(root, cwd, "/w/repository/x"), None);
         assert_eq!(relative(root, cwd, "/w/repo"), None);
+    }
+
+    #[test]
+    fn submodule_id_comes_from_the_staged_gitmodules() {
+        let base = std::env::temp_dir().join(format!("wh-sub-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let git = |args: &[&str]| {
+            assert!(std::process::Command::new("git")
+                .arg("-C")
+                .arg(&base)
+                .args(args)
+                .stdout(std::process::Stdio::null())
+                .status()
+                .unwrap()
+                .success());
+        };
+        std::fs::create_dir_all(base.join(".git/modules")).unwrap();
+        git(&["init", "-q"]);
+        let sub = base.join("lib/s");
+        let module = base.join(".git/modules/s");
+        git(&[
+            "init",
+            "-q",
+            "--separate-git-dir",
+            module.to_str().unwrap(),
+            sub.to_str().unwrap(),
+        ]);
+        let gm = "[submodule \"s\"]\n\tpath = lib/s\n\turl = ../S.git\n";
+        std::fs::write(base.join(".gitmodules"), gm).unwrap();
+        // Working tree only: not registered.
+        assert_eq!(
+            registered_submodule(&base, "example.com/team/proj", &sub),
+            None
+        );
+        git(&["add", ".gitmodules"]);
+        assert_eq!(
+            registered_submodule(&base, "example.com/team/proj", &sub).as_deref(),
+            Some("example.com/team/s")
+        );
+        // Another path, or a git dir that is not the module's own, is not the submodule.
+        std::fs::create_dir_all(base.join("other/.git")).unwrap();
+        assert_eq!(registered_submodule(&base, "x", &base.join("other")), None);
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
