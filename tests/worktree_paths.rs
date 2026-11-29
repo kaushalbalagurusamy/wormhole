@@ -310,3 +310,74 @@ async fn planted_git_dir_cannot_unprotect_a_path() {
     assert_eq!(decision(&r).as_deref(), Some("deny"), "{r}");
     assert!(warning(&r).contains(SA), "{r}");
 }
+
+/// A's lease on `vendor/**` (protected), and B about to edit under a planted `vendor/x`.
+async fn protected_vendor() -> Net {
+    let opts = Opts {
+        protected: vec!["vendor/**".into()],
+        ..Opts::default()
+    };
+    held_by_a(opts, "vendor/**").await
+}
+
+#[tokio::test]
+async fn planted_git_directory_with_commondir_is_refused() {
+    // A `.git` directory inside the checkout whose `commondir` names the real common dir
+    // is not a worktree: only the session's own root may have a `.git` directory.
+    let n = protected_vendor().await;
+    let sub = n.repo_b.join("vendor/x");
+    std::fs::create_dir_all(sub.join(".git")).unwrap();
+    std::fs::create_dir_all(sub.join("src")).unwrap();
+    std::fs::write(sub.join(".git/commondir"), "../../../.git\n").unwrap();
+    std::fs::write(sub.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(
+        sub.join(".git/gitdir"),
+        format!("{}\n", sub.join(".git").display()),
+    )
+    .unwrap();
+    let r = hook(&n.b, edit(SB, &n.repo_b, &sub.join("src/lib.rs"))).await;
+    assert_eq!(decision(&r).as_deref(), Some("deny"), "{r}");
+    assert!(warning(&r).contains(SA), "{r}");
+}
+
+#[tokio::test]
+async fn git_file_naming_an_admin_dir_inside_the_tree_is_refused() {
+    // The attacker writes both the admin dir and the `.git` file; the admin dir is not a
+    // child of the repository's own `worktrees/`, so the path stays under the session root.
+    let n = protected_vendor().await;
+    let admin = n.repo_b.join("evil/admin");
+    let sub = n.repo_b.join("vendor/y");
+    std::fs::create_dir_all(&admin).unwrap();
+    std::fs::create_dir_all(sub.join("src")).unwrap();
+    std::fs::write(
+        admin.join("commondir"),
+        format!("{}\n", n.repo_b.join(".git").display()),
+    )
+    .unwrap();
+    std::fs::write(admin.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(
+        admin.join("gitdir"),
+        format!("{}\n", sub.join(".git").display()),
+    )
+    .unwrap();
+    std::fs::write(sub.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+    let r = hook(&n.b, edit(SB, &n.repo_b, &sub.join("src/lib.rs"))).await;
+    assert_eq!(decision(&r).as_deref(), Some("deny"), "{r}");
+    assert!(warning(&r).contains(SA), "{r}");
+}
+
+#[tokio::test]
+async fn git_file_naming_a_registered_admin_dir_is_accepted() {
+    // A real nested worktree registered under the repository's `worktrees/` is accepted,
+    // so its path is worktree-relative and not under the protected `vendor/**`.
+    let n = protected_vendor().await;
+    let wt = add_worktree(&n.repo_b, &n.repo_b.join("vendor/real"), "real");
+    let r = hook(&n.b, edit(SB, &n.repo_b, &wt.join("src/lib.rs"))).await;
+    assert_ne!(decision(&r).as_deref(), Some("deny"), "{r}");
+    let ls = leases(&n).await;
+    assert!(
+        ls.iter()
+            .any(|(s, _, scope)| s == SB && scope == "src/lib.rs"),
+        "{ls:?}"
+    );
+}
