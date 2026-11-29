@@ -67,7 +67,7 @@ fn git_dir(dotgit: &Path) -> Option<PathBuf> {
 
 /// The canonical common git dir of the session's own checkout at `root`: its `.git`
 /// directory, or for a linked worktree the dir its admin dir's `commondir` names.
-fn session_common_dir(root: &Path) -> Option<PathBuf> {
+pub(crate) fn session_common_dir(root: &Path) -> Option<PathBuf> {
     let dotgit = root.join(".git");
     let gitdir = git_dir(&dotgit)?;
     let common = if dotgit.is_dir() {
