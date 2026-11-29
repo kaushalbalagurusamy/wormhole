@@ -496,7 +496,12 @@ async fn lease_check(
     if !hub_ok {
         return (output("PreToolUse", STALE_HUB), false);
     }
-    let Some((repo_id, root, rel)) = path.filter(|(_, _, rel)| rel.len() <= MAX_FIELD) else {
+    // Either spelling too long to check refuses the edit: a `.git` beneath the root must not
+    // shorten a path out of this refusal.
+    let alt = root_spelling(d, session, input);
+    let fits = !alt.as_ref().is_some_and(|(_, a)| a.len() > MAX_FIELD);
+    let Some((repo_id, root, rel)) = path.filter(|(_, _, rel)| fits && rel.len() <= MAX_FIELD)
+    else {
         // Deny only if the hub answers now: `hub_ok` can be a cached registration.
         let beat = Request::Heartbeat {
             session: session.into(),
@@ -513,9 +518,7 @@ async fn lease_check(
     // The session-root spelling is always checked too: a `.git` beneath the root (real or
     // planted, they look the same on disk) may add the worktree-relative check, never
     // replace this one.
-    let Some((sroot, alt)) =
-        root_spelling(d, session, input).filter(|(r, a)| *r != root || *a != rel)
-    else {
+    let Some((sroot, alt)) = alt.filter(|(r, a)| *r != root || *a != rel) else {
         return first;
     };
     let second = scope_check(d, session, &repo_id, &sroot, &alt, deadline).await;
@@ -552,8 +555,14 @@ fn root_spelling(d: &Daemon, session: &str, input: &Value) -> Option<(PathBuf, S
         (s.repo.as_ref()?.root.clone(), s.cwd.clone()?)
     };
     let root = std::fs::canonicalize(root).ok()?;
-    let rel = repo::canonical_relative(&root, &cwd, file).filter(|r| r.len() <= MAX_FIELD)?;
-    Some((root, text::plain(&rel, MAX_FIELD)))
+    let rel = repo::canonical_relative(&root, &cwd, file)?;
+    // One over MAX_FIELD comes back uncleaned, for the caller to refuse.
+    let rel = if rel.len() <= MAX_FIELD {
+        text::plain(&rel, MAX_FIELD)
+    } else {
+        rel
+    };
+    Some((root, rel))
 }
 
 /// Renew or acquire the lease on one scope, with the holder warning or protected deny.
