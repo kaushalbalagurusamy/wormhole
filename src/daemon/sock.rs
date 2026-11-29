@@ -527,6 +527,7 @@ async fn tool(d: &Daemon, session: &str, name: &str, args: &Value) -> Result<Str
                 &entries,
                 v["more"].as_bool().unwrap_or(false),
                 args["since"].as_u64().is_some(),
+                args["full"].as_bool().unwrap_or(false),
                 session,
                 &user,
             ))

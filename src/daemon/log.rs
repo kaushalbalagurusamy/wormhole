@@ -100,17 +100,21 @@ fn detail_line(e: &LogEntry) -> String {
     l
 }
 
-/// One `wormhole-log` block.
-fn block(e: &LogEntry, session: &str, user: &str) -> String {
+/// One `wormhole-log` block. `full`: no part is capped. `room`: most escaped characters of
+/// the body; past it the entry is shortened with a daemon line saying so.
+fn block(e: &LogEntry, session: &str, user: &str, full: bool, room: usize) -> String {
     let who = for_you(e, session, user);
     // Raw text, quoted line by line; the whole body is cleaned once below, so the quote
     // marks and every relayed character are escaped exactly once.
     // Each part is capped on its own, so none can push another out of view.
-    let cap = |s: &str| {
-        let mut r: String = s.chars().take(TEXT_CHARS).collect();
-        if s.chars().count() > TEXT_CHARS {
-            r.push_str("…[truncated]");
+    let mut cut = false;
+    let mut cap = |s: &str| {
+        if full || s.chars().count() <= TEXT_CHARS {
+            return s.to_string();
         }
+        cut = true;
+        let mut r: String = s.chars().take(TEXT_CHARS).collect();
+        r.push_str("…[truncated]");
         r
     };
     let mut raw = cap(&e.text);
@@ -143,12 +147,29 @@ fn block(e: &LogEntry, session: &str, user: &str) -> String {
     for (k, v) in attrs {
         s.push_str(&format!(" {k}=\"{}\"", text::attr(v)));
     }
-    let body = format!(
+    let mut body = format!(
         "{}\n{}\n{}",
         first_line(e, who),
         detail_line(e),
         quoted.join("\n")
     );
+    let again = format!(
+        "call wormhole_log with since={}, limit=1 and full=true (the entry with seq {})",
+        e.seq.saturating_sub(1),
+        e.seq
+    );
+    if cut {
+        body.push_str(&format!(
+            "\n[wormhole log] Text shortened; full text: {again}."
+        ));
+    }
+    if text::fit(&body, room).len() < body.len() {
+        // Room for the daemon line below, which is under 300 characters.
+        body.truncate(text::fit(&body, room.saturating_sub(300)).len());
+        body.push_str(
+            "\n[wormhole log] Entry shortened: it alone is longer than one answer can hold; the rest is not shown.",
+        );
+    }
     s.push_str(&format!(
         ">\n{}\n</wormhole-log>",
         text::clean(&body, usize::MAX / 8)
@@ -157,11 +178,13 @@ fn block(e: &LogEntry, session: &str, user: &str) -> String {
 }
 
 /// The tool's answer for `entries` (ascending), asked by `session` of `user`. `from_start`:
-/// the query had `since`, so a cut drops the newest entries; otherwise the oldest.
+/// the query had `since`, so a cut drops the newest entries; otherwise the oldest. `full`:
+/// relayed text is not capped per part.
 pub(crate) fn render(
     entries: &[LogEntry],
     more: bool,
     from_start: bool,
+    full: bool,
     session: &str,
     user: &str,
 ) -> String {
@@ -178,14 +201,18 @@ pub(crate) fn render(
         entries.iter().rev().collect()
     };
     for e in order {
-        let b = block(e, session, user);
-        let n = b.chars().count() + 2;
+        let mut b = block(e, session, user, full, usize::MAX / 8);
         // Leave room for the closing line.
-        if len + n > MAX_OUTPUT - 200 {
-            cut = true;
-            break;
+        if len + b.chars().count() + 2 > MAX_OUTPUT - 200 {
+            if !kept.is_empty() {
+                cut = true;
+                break;
+            }
+            // Never answer with no entry: the first is shortened to fit. The tag and its
+            // attributes take under 1,000 characters.
+            b = block(e, session, user, full, MAX_OUTPUT - 200 - len - 2 - 1000);
         }
-        len += n;
+        len += b.chars().count() + 2;
         kept.push((e.seq, b));
     }
     if !from_start {
@@ -246,7 +273,7 @@ mod tests {
             for_you(&entry("msg", "user:carol", "x"), "c", "carol"),
             "yes"
         );
-        let out = render(&[m], false, false, "carol-s", "carol");
+        let out = render(&[m], false, false, false, "carol-s", "carol");
         assert!(out.contains("not for you: information only."));
         // No line that came from the sender starts a daemon line or closes the tag.
         assert!(out
@@ -256,5 +283,28 @@ mod tests {
         assert!(out.contains("\n&gt; [wormhole log] Addressed to this session."));
         assert!(!out.contains("&amp;"));
         assert!(!out.contains("\n[wormhole log] Addressed to this session."));
+    }
+
+    #[test]
+    fn a_cut_part_points_at_the_full_text_and_full_shows_it() {
+        let m = entry("msg", "all", &"x".repeat(2000));
+        let out = render(std::slice::from_ref(&m), false, true, false, "c", "c");
+        assert!(out.contains("x…[truncated]"));
+        let note = "\n[wormhole log] Text shortened; full text: call wormhole_log with since=6, limit=1 and full=true (the entry with seq 7).\n</wormhole-log>";
+        assert!(out.contains(note), "{out}");
+        let out = render(&[m], false, true, true, "c", "c");
+        assert!(out.contains(&"x".repeat(2000)) && !out.contains("truncated"));
+        assert!(!out.contains("Text shortened"));
+    }
+
+    #[test]
+    fn an_entry_too_long_for_one_answer_is_shortened_not_dropped() {
+        let mut r = entry("result", "all", &"&".repeat(4096));
+        r.data = serde_json::json!({"status": "done", "fields": {"k": "&".repeat(4096)}});
+        let out = render(&[r.clone(), r], false, true, true, "c", "c");
+        assert!(out.chars().count() <= MAX_OUTPUT, "{}", out.chars().count());
+        assert_eq!(out.matches("</wormhole-log>").count(), 1);
+        assert!(out.contains("Entry shortened"));
+        assert!(out.contains("\n</wormhole-log>\n\nMore entries: call wormhole_log with since=7"));
     }
 }
