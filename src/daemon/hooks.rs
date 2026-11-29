@@ -242,19 +242,12 @@ async fn handle_event(d: &Daemon, input: Value) -> Value {
 /// Note the session locally and make sure the hub knows it. False if the hub is unavailable.
 async fn ensure_session(d: &Daemon, session: &str, cwd: Option<&Path>, deadline: Instant) -> bool {
     let found = cwd.and_then(repo::find);
-    // Resolved outside the lock: it may run git.
-    let cur =
-        d.st.lock()
-            .unwrap()
-            .sessions
-            .get(session)
-            .and_then(|s| s.repo.clone());
-    let found = cwd.and_then(|c| pinned(cur.as_ref(), c, found));
     {
         let mut st = d.st.lock().unwrap();
         let s = st.sess(session);
         s.touch();
         if let Some(c) = cwd {
+            let found = pinned(s.repo.as_ref(), c, found);
             if s.cwd.as_deref() != Some(c) || s.repo != found {
                 s.cwd = Some(c.to_path_buf());
                 if s.repo != found {
@@ -268,11 +261,11 @@ async fn ensure_session(d: &Daemon, session: &str, cwd: Option<&Path>, deadline:
 }
 
 /// The session's repository for a hook from `cwd`. Once known, its root and id stay fixed
-/// while the cwd is in no repository or under that root: git config or a `.git` written
+/// while the cwd is in no repository, or under that root in a checkout sharing its git dir
+/// (the root itself, or a nested worktree, real or planted): git config or a `.git` written
 /// beneath the root must not re-root the session or change its id. Only the branch is
-/// re-read. The one move inside the root is into a submodule the root's committed
-/// `.gitmodules` registers (see `repo::registered_submodule`). A cwd outside the root moves
-/// the session as before.
+/// re-read. A cwd in a separate repository (a submodule, a nested clone) or outside the
+/// root moves the session as before.
 fn pinned(
     cur: Option<&repo::RepoInfo>,
     cwd: &Path,
@@ -283,15 +276,12 @@ fn pinned(
     };
     let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let inside = cwd.starts_with(&r.root) || canon(cwd).starts_with(canon(&r.root));
-    if let Some(f) = found {
-        if !inside {
-            return Some(f);
-        }
-        if f.root != r.root {
-            if let Some(id) = repo::registered_submodule(&r.root, &r.id, &f.root) {
-                return Some(repo::RepoInfo { id, ..f });
-            }
-        }
+    if let Some(f) = found.filter(|f| {
+        !inside
+            || (f.root != r.root
+                && repo::session_common_dir(&f.root) != repo::session_common_dir(&r.root))
+    }) {
+        return Some(f);
     }
     let branch = repo::find(&r.root)
         .filter(|f| f.root == r.root)
