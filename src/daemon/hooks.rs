@@ -212,8 +212,12 @@ async fn handle_event(d: &Daemon, input: Value) -> Value {
         "PreToolUse" => pre_tool_use(d, session, &input, hub_ok, deadline).await,
         "PostToolUse" => {
             let recorded = record_activity(d, session, &input, hub_ok, deadline).await;
+            let shell = super::shell::post(d, session, &input, hub_ok, deadline).await;
             let stale = if hub_ok && recorded { "" } else { STALE_HUB };
-            output("PostToolUse", &join(&[stale, &take_inbox(d, session)]))
+            output(
+                "PostToolUse",
+                &join(&[stale, &shell, &take_inbox(d, session)]),
+            )
         }
         "UserPromptSubmit" => {
             let stale = if hub_ok { "" } else { STALE_HUB };
@@ -427,6 +431,7 @@ async fn pre_tool_use(
     hub_ok: bool,
     deadline: Instant,
 ) -> Value {
+    super::shell::pre(d, session, input, deadline).await;
     let (out, granted) = lease_check(d, session, input, hub_ok, deadline).await;
     super::deleg::bypass(d, session, input, out, granted, hub_ok).await
 }
@@ -599,9 +604,10 @@ async fn record_activity(
         return true;
     }
     let (kind, repo_id, paths, summary) = if EDIT_TOOLS.contains(&tool) {
-        let Some((repo_id, _, rel)) = path else {
+        let Some((repo_id, root, rel)) = path else {
             return true;
         };
+        super::shell::note_edit(d, session, &root, &rel);
         // Your own edit counts as having read the result.
         d.st.lock()
             .unwrap()
