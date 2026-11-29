@@ -245,3 +245,40 @@ async fn p8_nested_worktree_env_stays_denied() {
     let r = hook(&n.b, pre_edit(SB, &n.repo_b, ".worktrees/f/.env")).await;
     assert_eq!(decision(&r).as_deref(), Some("deny"), "{r}");
 }
+
+/// Round 2 probe n4: a session-root path over the field limit is refused on main ("too long
+/// to check"); a `.git` planted part-way down must not shorten it into an allowed edit.
+#[tokio::test]
+async fn n4_root_spelling_over_max_field_worktree_spelling_under() {
+    let n = net(Opts {
+        protected: vec!["**/.env*".into()],
+        ..Opts::default()
+    })
+    .await;
+    hook(&n.a, session_start(SA, &n.repo_a)).await;
+    hook(&n.b, session_start(SB, &n.repo_b)).await;
+    tool(&n.a, SA, "lease", json!({"scope": "dddddd/**"}))
+        .await
+        .unwrap();
+    let (a, b) = ("a".repeat(250), "b".repeat(250));
+    let long = format!("dddddd/{a}/{b}/.env");
+    assert!(long.len() > 512 && long.len() - 7 <= 512);
+    create_dir_all(n.repo_b.join(format!("dddddd/{a}/{b}"))).unwrap();
+    write(n.repo_b.join(&long), "x").unwrap();
+    let deny = |r: serde_json::Value, what: &str| {
+        assert_eq!(decision(&r).as_deref(), Some("deny"), "{what}: {r}");
+    };
+    deny(
+        hook(&n.b, pre_edit(SB, &n.repo_b, "dddddd/.env")).await,
+        "control: short held protected",
+    );
+    deny(
+        hook(&n.b, pre_edit(SB, &n.repo_b, &long)).await,
+        "control: long path, nothing planted",
+    );
+    add_worktree(&n.repo_b, &n.repo_b.join("dddddd"), "d");
+    deny(
+        hook(&n.b, pre_edit(SB, &n.repo_b, &long)).await,
+        "BYPASS via over-long root spelling",
+    );
+}
