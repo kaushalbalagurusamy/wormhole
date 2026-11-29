@@ -175,9 +175,14 @@ fn warning(v: &Value) -> String {
 async fn sed_on_leased_path_warns_after_the_call() {
     let (n, repo) = setup(Opts::default()).await;
     lease_a(&n, "docs/a.md").await;
-    let out = run(&n.b, SB, &repo, "toolu_s1", bash("sed -i s/a/aa/ docs/a.md"), || {
-        std::fs::write(repo.join("docs/a.md"), "aaaa\n").unwrap()
-    })
+    let out = run(
+        &n.b,
+        SB,
+        &repo,
+        "toolu_s1",
+        bash("sed -i s/a/aa/ docs/a.md"),
+        || std::fs::write(repo.join("docs/a.md"), "aaaa\n").unwrap(),
+    )
     .await;
     let c = ctx(&out);
     assert!(c.contains(SA) && c.contains("docs/a.md"), "{out}");
@@ -196,9 +201,14 @@ async fn sed_on_leased_path_warns_after_the_call() {
 #[tokio::test]
 async fn shell_edit_on_free_path_takes_a_lease() {
     let (n, repo) = setup(Opts::default()).await;
-    let out = run(&n.b, SB, &repo, "toolu_s2", bash("printf x >> docs/b.md"), || {
-        std::fs::write(repo.join("docs/b.md"), "b and more\n").unwrap()
-    })
+    let out = run(
+        &n.b,
+        SB,
+        &repo,
+        "toolu_s2",
+        bash("printf x >> docs/b.md"),
+        || std::fs::write(repo.join("docs/b.md"), "b and more\n").unwrap(),
+    )
     .await;
     assert!(!ctx(&out).contains("WARNING"), "{out}");
     let ls = eventually(5, || async {
@@ -227,9 +237,14 @@ async fn new_and_deleted_files_are_reported() {
 #[tokio::test]
 async fn git_mv_reports_both_paths() {
     let (n, repo) = setup(Opts::default()).await;
-    run(&n.b, SB, &repo, "toolu_s3", bash("git mv docs/b.md docs/c.md"), || {
-        git(&repo, &["mv", "docs/b.md", "docs/c.md"])
-    })
+    run(
+        &n.b,
+        SB,
+        &repo,
+        "toolu_s3",
+        bash("git mv docs/b.md docs/c.md"),
+        || git(&repo, &["mv", "docs/b.md", "docs/c.md"]),
+    )
     .await;
     wait_shell(&n, SB, &["docs/b.md", "docs/c.md"]).await;
 }
@@ -238,9 +253,14 @@ async fn git_mv_reports_both_paths() {
 async fn already_dirty_file_changed_again_is_seen() {
     let (n, repo) = setup(Opts::default()).await;
     std::fs::write(repo.join("src/lib.rs"), "// dirty before\n").unwrap();
-    run(&n.b, SB, &repo, "toolu_s4", bash("sed -i s/x/y/ src/lib.rs"), || {
-        std::fs::write(repo.join("src/lib.rs"), "// dirty, and changed again\n").unwrap()
-    })
+    run(
+        &n.b,
+        SB,
+        &repo,
+        "toolu_s4",
+        bash("sed -i s/x/y/ src/lib.rs"),
+        || std::fs::write(repo.join("src/lib.rs"), "// dirty, and changed again\n").unwrap(),
+    )
     .await;
     wait_shell(&n, SB, &["src/lib.rs"]).await;
 }
@@ -263,9 +283,14 @@ async fn unchanged_dirty_file_is_not_reported() {
 async fn shell_edit_does_not_consume_deny_first() {
     let (n, repo) = setup(Opts::default()).await;
     lease_a(&n, "docs/a.md").await;
-    run(&n.b, SB, &repo, "toolu_s5", bash("sed -i s/a/aa/ docs/a.md"), || {
-        std::fs::write(repo.join("docs/a.md"), "aaaa\n").unwrap()
-    })
+    run(
+        &n.b,
+        SB,
+        &repo,
+        "toolu_s5",
+        bash("sed -i s/a/aa/ docs/a.md"),
+        || std::fs::write(repo.join("docs/a.md"), "aaaa\n").unwrap(),
+    )
     .await;
     // The next Edit of the same path is still checked against A's lease as a first attempt.
     let mut pre = pre_edit(SB, &repo, "docs/a.md");
@@ -323,10 +348,17 @@ async fn git_add_and_commit_report_no_edits() {
     let (n, repo) = setup(Opts::default()).await;
     lease_a(&n, "docs/a.md").await;
     std::fs::write(repo.join("docs/a.md"), "edited before the call\n").unwrap();
-    let out = run(&n.b, SB, &repo, "toolu_s9", bash("git commit -am wip"), || {
-        git(&repo, &["add", "docs/a.md"]);
-        git(&repo, &["commit", "-q", "-m", "wip"]);
-    })
+    let out = run(
+        &n.b,
+        SB,
+        &repo,
+        "toolu_s9",
+        bash("git commit -am wip"),
+        || {
+            git(&repo, &["add", "docs/a.md"]);
+            git(&repo, &["commit", "-q", "-m", "wip"]);
+        },
+    )
     .await;
     assert!(!ctx(&out).contains("WARNING"), "{out}");
     let acts = eventually(5, || async {
@@ -344,9 +376,14 @@ async fn git_reset_soft_reports_no_edits() {
     let (n, repo) = setup(Opts::default()).await;
     std::fs::write(repo.join("docs/a.md"), "second commit\n").unwrap();
     git(&repo, &["commit", "-q", "-am", "second"]);
-    run(&n.b, SB, &repo, "toolu_s10", bash("git reset --soft HEAD~1"), || {
-        git(&repo, &["reset", "-q", "--soft", "HEAD~1"])
-    })
+    run(
+        &n.b,
+        SB,
+        &repo,
+        "toolu_s10",
+        bash("git reset --soft HEAD~1"),
+        || git(&repo, &["reset", "-q", "--soft", "HEAD~1"]),
+    )
     .await;
     assert!(settled_shell(&n, SB).await.is_empty());
 }
@@ -359,9 +396,14 @@ async fn protected_shell_edit_says_it_could_not_be_refused() {
     })
     .await;
     lease_a(&n, "docs/a.md").await;
-    let out = run(&n.b, SB, &repo, "toolu_s11", bash("sed -i x docs/a.md"), || {
-        std::fs::write(repo.join("docs/a.md"), "protected change\n").unwrap()
-    })
+    let out = run(
+        &n.b,
+        SB,
+        &repo,
+        "toolu_s11",
+        bash("sed -i x docs/a.md"),
+        || std::fs::write(repo.join("docs/a.md"), "protected change\n").unwrap(),
+    )
     .await;
     let c = ctx(&out);
     assert!(c.contains(SA) && c.contains("protected"), "{c}");

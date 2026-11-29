@@ -109,7 +109,13 @@ mod tests {
         for t in ["Edit", "Write", "MultiEdit", "NotebookEdit", "Bash", "Read"] {
             assert!(names.contains(&t), "{t}");
         }
-        for t in ["NotebookRead", "Grep", "Glob", "BashOutput", "mcp__wormhole__wormhole_send"] {
+        for t in [
+            "NotebookRead",
+            "Grep",
+            "Glob",
+            "BashOutput",
+            "mcp__wormhole__wormhole_send",
+        ] {
             assert!(!names.contains(&t), "{t}");
         }
         assert!(inner.chars().all(|c| c.is_ascii_alphanumeric() || c == '|'));

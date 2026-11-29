@@ -22,7 +22,11 @@ fn add_worktree(main: &Path, wt: &Path, name: &str) -> PathBuf {
     std::fs::create_dir_all(&admin).unwrap();
     std::fs::write(admin.join("commondir"), "../..\n").unwrap();
     std::fs::write(admin.join("HEAD"), format!("ref: refs/heads/{name}\n")).unwrap();
-    std::fs::write(admin.join("gitdir"), format!("{}\n", wt.join(".git").display())).unwrap();
+    std::fs::write(
+        admin.join("gitdir"),
+        format!("{}\n", wt.join(".git").display()),
+    )
+    .unwrap();
     std::fs::create_dir_all(wt.join("src")).unwrap();
     std::fs::create_dir_all(wt.join("secrets")).unwrap();
     std::fs::write(wt.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
@@ -157,11 +161,13 @@ async fn nested_worktree_edit_uses_worktree_relative_path() {
     assert_eq!(warning(&r).trim(), "", "{r}");
     let ls = leases(&n).await;
     assert!(
-        ls.iter().any(|(s, _, scope)| s == SB && scope == "src/free.rs"),
+        ls.iter()
+            .any(|(s, _, scope)| s == SB && scope == "src/free.rs"),
         "{ls:?}"
     );
     assert!(
-        !ls.iter().any(|(_, _, scope)| scope.starts_with(".worktrees")),
+        !ls.iter()
+            .any(|(_, _, scope)| scope.starts_with(".worktrees")),
         "{ls:?}"
     );
 }
@@ -217,10 +223,24 @@ async fn bypass_does_not_extend_to_sibling_worktree() {
     .await;
     hook(&n.a, session_start(SA, &n.repo_a)).await;
     hook(&n.b, session_start(SB, &n.repo_b)).await;
-    delegate_tool(&n.a, SA, SB, "FB-wt", "any", "work", json!({"exit": "done"}))
-        .await
-        .unwrap();
-    wait_all(&n.b, SB, &n.repo_b, &["[wormhole delegation] request", "FB-wt"]).await;
+    delegate_tool(
+        &n.a,
+        SA,
+        SB,
+        "FB-wt",
+        "any",
+        "work",
+        json!({"exit": "done"}),
+    )
+    .await
+    .unwrap();
+    wait_all(
+        &n.b,
+        SB,
+        &n.repo_b,
+        &["[wormhole delegation] request", "FB-wt"],
+    )
+    .await;
     // Inside the session's own checkout the contract answers allow.
     let own = hook(&n.b, edit(SB, &n.repo_b, &n.repo_b.join("src/own.rs"))).await;
     assert_eq!(decision(&own).as_deref(), Some("allow"), "{own}");
