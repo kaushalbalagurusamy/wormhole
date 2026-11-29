@@ -476,4 +476,48 @@ mod tests {
             .contains("fedcba9"));
         assert_eq!(update_notice(ours, &json!({"commit": newest}), &seen), None);
     }
+
+    #[tokio::test]
+    async fn tool_result_carries_the_notice_once_when_the_daemon_differs() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let dir = std::env::temp_dir().join(format!("wh-mcp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("fake.sock");
+        let _ = std::fs::remove_file(&sock);
+        let l = tokio::net::UnixListener::bind(&sock).unwrap();
+        // A daemon on another build: ping names a different commit.
+        tokio::spawn(async move {
+            while let Ok((s, _)) = l.accept().await {
+                tokio::spawn(async move {
+                    let (r, mut w) = s.into_split();
+                    let mut lines = BufReader::new(r).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let req: Value = serde_json::from_str(&line).unwrap();
+                        let data = match req["op"].as_str() {
+                            Some("ping") => {
+                                json!({"commit": "abcdef0123456789abcdef0123456789abcdef01"})
+                            }
+                            _ => json!({"text": "tool output"}),
+                        };
+                        let resp = json!({"id": req["id"], "ok": true, "data": data});
+                        w.write_all(format!("{resp}\n").as_bytes()).await.unwrap();
+                    }
+                });
+            }
+        });
+        let params = json!({"name": "wormhole_who", "arguments": {}});
+        let text = |r: Value| r["content"][0]["text"].as_str().unwrap().to_string();
+        let first = text(call_tool(&sock, Some("s"), &params).await);
+        if crate::COMMIT == "unknown" {
+            assert_eq!(first, "tool output");
+            return;
+        }
+        assert!(
+            first.starts_with("tool output\n\n[wormhole] Updated to abcdef0;"),
+            "{first}"
+        );
+        let second = text(call_tool(&sock, Some("s"), &params).await);
+        assert_eq!(second, "tool output");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
