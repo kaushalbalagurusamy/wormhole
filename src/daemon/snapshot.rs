@@ -218,9 +218,12 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     fn dir() -> PathBuf {
+        // A counter too: parallel tests can read the same clock value.
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let d = std::env::temp_dir().join(format!(
-            "wh-snap-{}-{}",
+            "wh-snap-{}-{}-{}",
             std::process::id(),
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
