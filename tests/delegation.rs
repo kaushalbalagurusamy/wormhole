@@ -197,7 +197,7 @@ async fn scoped_instruction_end_to_end() {
     );
 
     // B holds the leases: A's edit inside the paths is warned about, naming B's session.
-    let w = ctx(&hook(&n.a, pre_edit(SA, &n.repo_a, "src/a/x.rs")).await);
+    let w = warned(&hook(&n.a, pre_edit(SA, &n.repo_a, "src/a/x.rs")).await);
     assert!(w.contains("WARNING") && w.contains(SB), "{w}");
     let who = tool(&n.b, SB, "who", json!({})).await.unwrap();
     assert!(who.contains("src/a/**"), "{who}");
@@ -241,7 +241,7 @@ async fn scoped_instruction_end_to_end() {
 
     // B's leases on the paths are released, so A can edit there again.
     eventually(5, || async {
-        let w = ctx(&hook(&n.a, pre_edit(SA, &n.repo_a, "src/a/x.rs")).await);
+        let w = warned(&hook(&n.a, pre_edit(SA, &n.repo_a, "src/a/x.rs")).await);
         (!w.contains("WARNING")).then_some(())
     })
     .await;
@@ -271,7 +271,7 @@ async fn sender_leases_are_handed_off_and_broader_ones_block_acceptance() {
     )
     .await;
     // The lease moved to B: A's own edit is now the one that warns.
-    let w = ctx(&hook(&n.a, pre_edit(SA, &n.repo_a, "src/a/x.rs")).await);
+    let w = warned(&hook(&n.a, pre_edit(SA, &n.repo_a, "src/a/x.rs")).await);
     assert!(w.contains("WARNING") && w.contains(SB), "{w}");
 
     // A lease of the sender that is broader than the contract path blocks the acceptance.

@@ -55,6 +55,8 @@ pub(crate) struct Sess {
     pub inbox: VecDeque<Notice>,
     pub dropped: usize,
     pub subs: Vec<mpsc::UnboundedSender<Value>>,
+    /// (repo, path, holder's token) already denied once, so a retry goes ahead (#1).
+    pub conflict_denied: std::collections::HashSet<(String, String, u64)>,
 }
 
 impl Sess {
@@ -71,6 +73,7 @@ impl Sess {
             inbox: VecDeque::new(),
             dropped: 0,
             subs: Vec::new(),
+            conflict_denied: std::collections::HashSet::new(),
         }
     }
 

@@ -502,8 +502,19 @@ async fn lease_check(
                 (out, true)
             }
             Ok(LeaseResult::Held { lease }) => {
-                let t = held_text(&lease, &rel, &repo_id, protected, lost);
-                let out = if protected {
+                let mut t = held_text(&lease, &rel, &repo_id, protected, lost);
+                // A deny reason reaches the model before the edit; additionalContext only after
+                // it. So the first attempt per holder token is denied; a retry goes ahead.
+                let first = !protected
+                    && d.st.lock().unwrap().sess(session).conflict_denied.insert((
+                        repo_id.clone(),
+                        rel.clone(),
+                        lease.token,
+                    ));
+                if first {
+                    t.push_str(" This first attempt was denied so you see this before editing; if you still want to edit it, try again and it will go ahead.");
+                }
+                let out = if protected || first {
                     json!({"hookSpecificOutput": {
                         "hookEventName": "PreToolUse",
                         "permissionDecision": "deny",

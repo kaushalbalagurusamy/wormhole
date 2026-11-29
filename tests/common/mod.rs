@@ -326,6 +326,13 @@ pub fn ctx(v: &Value) -> String {
         .to_string()
 }
 
+/// What a PreToolUse told the model: the deny reason if it denied, else `ctx`.
+pub fn warned(v: &Value) -> String {
+    v["hookSpecificOutput"]["permissionDecisionReason"]
+        .as_str()
+        .map_or_else(|| ctx(v), str::to_string)
+}
+
 pub fn decision(v: &Value) -> Option<String> {
     v["hookSpecificOutput"]["permissionDecision"]
         .as_str()

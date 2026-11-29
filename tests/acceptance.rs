@@ -47,14 +47,18 @@ async fn lease_conflict_warning() {
     assert_eq!(ctx(&r), "");
     assert_eq!(decision(&r), None);
 
+    // The first conflicting attempt is denied, so the warning is read before the edit (#1).
     let r = hook(&n.b, pre_edit(SB, &n.repo_b, "src/lib.rs")).await;
-    let c = ctx(&r);
+    assert_eq!(decision(&r).as_deref(), Some("deny"), "{r}");
+    let c = warned(&r);
     assert!(c.contains("WARNING"), "{c}");
     for want in ["src/lib.rs", SA, "alice", "machine-a", "since"] {
         assert!(c.contains(want), "missing {want}: {c}");
     }
-    // Warn, never allow (that would skip the user's permission prompt) and never deny.
-    assert_eq!(decision(&r), None);
+    // A deliberate retry goes ahead with the warning; wormhole never answers allow.
+    let r = hook(&n.b, pre_edit(SB, &n.repo_b, "src/lib.rs")).await;
+    assert_eq!(decision(&r), None, "{r}");
+    assert!(ctx(&r).contains("WARNING"), "{r}");
 
     let r = hook(&n.b, pre_edit(SB, &n.repo_b, "src/other.rs")).await;
     assert_eq!(ctx(&r), "");
@@ -238,7 +242,7 @@ async fn lease_transfer_handshake() {
         ctx(&hook(&n.b, pre_edit(SB, &n.repo_b, "src/lib.rs")).await),
         ""
     );
-    let c = ctx(&hook(&n.a, pre_edit(SA, &n.repo_a, "src/lib.rs")).await);
+    let c = warned(&hook(&n.a, pre_edit(SA, &n.repo_a, "src/lib.rs")).await);
     assert!(c.contains("WARNING") && c.contains(SB), "{c}");
 
     // The deny side of the handshake.
@@ -281,7 +285,7 @@ async fn fencing_rejects_stale_holder() {
         ""
     );
     // A still carries its old token; the hub rejects it and A is told who holds the path.
-    let c = ctx(&hook(&n.a, pre_edit(SA, &n.repo_a, "src/lib.rs")).await);
+    let c = warned(&hook(&n.a, pre_edit(SA, &n.repo_a, "src/lib.rs")).await);
     assert!(c.contains("WARNING") && c.contains(SB), "{c}");
     assert!(c.contains("no longer valid"), "{c}");
 }
@@ -837,7 +841,7 @@ async fn session_timed_out_by_the_hub_recovers_on_its_next_hook() {
     assert_eq!(ctx(&r), "", "{r}");
     hook(&n.a, post_edit(SA, &n.repo_a, "src/lib.rs")).await;
     // The lease and the edit reached the hub: B is warned.
-    let c = ctx(&hook(&n.b, pre_edit(SB, &n.repo_b, "src/lib.rs")).await);
+    let c = warned(&hook(&n.b, pre_edit(SB, &n.repo_b, "src/lib.rs")).await);
     assert!(c.contains("WARNING") && c.contains(SA), "{c}");
 }
 
@@ -917,10 +921,13 @@ async fn oversized_edit_requests_are_still_checked() {
     // 40 MiB Write to a protected path another session holds: denied.
     let r = reply_json(&big_write(&n.b, SB, &n.repo_b, "secrets/key.txt", 40).await);
     assert_eq!(decision(&r).as_deref(), Some("deny"), "{r}");
-    // 40 MiB Write to a leased path: warned.
+    // 40 MiB Write to a leased path: warned, by a first-attempt deny (#1).
     let r = reply_json(&big_write(&n.b, SB, &n.repo_b, "src/lib.rs", 40).await);
-    assert!(ctx(&r).contains("WARNING") && ctx(&r).contains(SA), "{r}");
-    assert_eq!(decision(&r), None);
+    assert!(
+        warned(&r).contains("WARNING") && warned(&r).contains(SA),
+        "{r}"
+    );
+    assert_eq!(decision(&r).as_deref(), Some("deny"), "{r}");
     // Over the limit and unparseable: denied, saying why.
     let junk = format!(
         "{{\"hook_event_name\": \"PreToolUse\", \"x\": [{}",
@@ -1108,7 +1115,7 @@ async fn leasing_a_directory_covers_edits_inside_it() {
         .await
         .unwrap();
     assert!(r.contains("src/"), "{r}");
-    let c = ctx(&hook(&n.b, pre_edit(SB, &n.repo_b, "src/lib.rs")).await);
+    let c = warned(&hook(&n.b, pre_edit(SB, &n.repo_b, "src/lib.rs")).await);
     assert!(c.contains("WARNING") && c.contains(SA), "{c}");
 }
 
