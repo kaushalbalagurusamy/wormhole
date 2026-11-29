@@ -238,7 +238,7 @@ async fn ensure_session(d: &Daemon, session: &str, cwd: Option<&Path>, deadline:
     {
         let mut st = d.st.lock().unwrap();
         let s = st.sess(session);
-        s.last_active = Instant::now();
+        s.touch();
         if let Some(c) = cwd {
             if s.cwd.as_deref() != Some(c) || s.repo != found {
                 s.cwd = Some(c.to_path_buf());

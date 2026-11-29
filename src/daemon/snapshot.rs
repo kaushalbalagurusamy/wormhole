@@ -78,6 +78,7 @@ fn to_json(st: &State, budget: usize) -> Value {
                 "cwd": s.cwd,
                 "task": s.task,
                 "idle_ms": s.last_active.elapsed().as_millis() as u64,
+                "seen": s.seen,
                 "inbox": inbox,
             })
         })
@@ -164,6 +165,8 @@ fn from_json(v: &Value) -> State {
             sess.repo = crate::repo::find(Path::new(c));
         }
         sess.task = s["task"].as_str().unwrap_or("").to_string();
+        // A snapshot from before `seen` existed: treat its sessions as seen, as that daemon did.
+        sess.seen = s["seen"].as_bool().unwrap_or(true);
         let idle = Duration::from_millis(s["idle_ms"].as_u64().unwrap_or(0));
         sess.last_active = Instant::now()
             .checked_sub(idle)
@@ -237,6 +240,7 @@ mod tests {
             ..State::default()
         };
         let s = st.sess("s1");
+        s.touch();
         s.cwd = Some(d.clone());
         s.task = "fixing".into();
         s.notify(n(40, "first"));
@@ -255,6 +259,12 @@ mod tests {
         assert!(!back.sessions.contains_key("gone"));
         let s = &back.sessions["s1"];
         assert_eq!(s.task, "fixing");
+        // Restored sessions stay live, so a restart does not let the hub time them out.
+        assert!(back.live_ids().contains(&"s1".to_string()));
+        assert!(
+            !back.live_ids().contains(&"s2".to_string()),
+            "never seen, only created"
+        );
         assert_eq!(s.cwd.as_deref(), Some(d.as_path()));
         let seqs: Vec<u64> = s.inbox.iter().map(|n| n.seq).collect();
         assert_eq!(seqs, [40, 41]);
