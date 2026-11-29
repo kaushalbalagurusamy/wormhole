@@ -85,6 +85,14 @@ impl Sess {
         self.seen = true;
     }
 
+    /// Holds a message young enough to still hold the hub cursor back (see `ack_point`).
+    fn holds_mail(&self) -> bool {
+        let now = crate::proto::now_ms();
+        self.inbox
+            .iter()
+            .any(|n| n.msg_seq.is_some() && now.saturating_sub(n.ts) < HOLD_CURSOR_MS)
+    }
+
     /// True while at least one attached channel is still open.
     fn has_sub(&self) -> bool {
         self.subs.iter().any(|x| !x.is_closed())
@@ -202,7 +210,7 @@ impl State {
     pub fn prune_stale(&mut self, max_idle: Duration) {
         self.sessions.retain(|_, s| {
             s.subs.retain(|x| !x.is_closed());
-            !s.subs.is_empty() || s.last_active.elapsed() <= max_idle
+            !s.subs.is_empty() || s.last_active.elapsed() <= max_idle || s.holds_mail()
         });
     }
 

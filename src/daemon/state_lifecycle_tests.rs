@@ -75,3 +75,17 @@ fn prune_drops_long_idle_unattached_records_only() {
     assert_eq!(left, ["old-attached", "young"]);
     drop(rx);
 }
+
+#[test]
+fn prune_keeps_a_record_still_holding_an_undelivered_message() {
+    let mut st = State::default();
+    st.apply(&msg_to(1, "away"));
+    st.sess("away").last_active = ago(5 * 3600);
+    st.apply(&msg_to(2, "long-gone"));
+    st.sess("long-gone").last_active = ago(5 * 3600);
+    // Older than the cursor hold window: no longer worth keeping.
+    st.sess("long-gone").inbox[0].ts = crate::proto::now_ms() - 25 * 3600 * 1000;
+    st.prune_stale(Duration::from_secs(4 * 3600));
+    assert!(st.sessions.contains_key("away"));
+    assert!(!st.sessions.contains_key("long-gone"));
+}
