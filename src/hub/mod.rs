@@ -518,10 +518,6 @@ pub(crate) fn host_allowed(host: &str, listen: SocketAddr, names: &[String]) -> 
     })
 }
 
-fn now() -> u64 {
-    now_ms()
-}
-
 fn field(name: &str, s: &str) -> Result<(), String> {
     if s.is_empty() || s.len() > MAX_FIELD || s.chars().any(text::unsafe_in_name) {
         return Err(format!("invalid {name}"));
@@ -791,7 +787,7 @@ impl Hub {
     /// Append to the log and fan out, in sequence order.
     fn emit(&self, kind: &str, peer: &Peer, session: &str, data: Value) -> Result<Event, String> {
         let st = self.store.lock().unwrap();
-        let e = db(st.append(now(), kind, &peer.user, &peer.machine, session, data))?;
+        let e = db(st.append(now_ms(), kind, &peer.user, &peer.machine, session, data))?;
         let _ = self.tx.send(e.clone());
         Ok(e)
     }
@@ -826,7 +822,7 @@ impl Hub {
     }
 
     fn handle(&self, peer: &Peer, req: Request) -> Result<Value, String> {
-        let t = now();
+        let t = now_ms();
         match req {
             Request::Hello {
                 session,
@@ -1400,7 +1396,7 @@ impl Hub {
             .map(|s| s.info.clone())
             .collect();
         sessions.sort_by_key(|s| s.since);
-        let leases = db(self.store.lock().unwrap().leases(now()))?;
+        let leases = db(self.store.lock().unwrap().leases(now_ms()))?;
         let mut daemons: Vec<DaemonInfo> = self.daemons.lock().unwrap().values().cloned().collect();
         daemons.sort_by(|a, b| (&a.user, &a.machine).cmp(&(&b.user, &b.machine)));
         Ok(Snapshot {
@@ -1424,7 +1420,7 @@ async fn sweep(hub: Arc<Hub>) {
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     loop {
         tick.tick().await;
-        hub.sweep_once(now());
+        hub.sweep_once(now_ms());
     }
 }
 
@@ -1473,7 +1469,7 @@ mod tests {
         )
         .unwrap();
         // Presence times out: the session's leases go with it, but the id stays bound.
-        h.sweep_once(now() + PRESENCE_TIMEOUT_MS + 1000);
+        h.sweep_once(now_ms() + PRESENCE_TIMEOUT_MS + 1000);
         assert!(h.snapshot().unwrap().leases.is_empty());
         assert!(h.snapshot().unwrap().sessions.is_empty());
         assert!(h.handle(&b, hello("s1")).is_err());
@@ -1546,7 +1542,7 @@ mod tests {
         let e = last_event(&h);
         assert!(h.visible(&e, &a));
         assert!(!h.visible(&e, &b));
-        h.sweep_once(now() + PRESENCE_TIMEOUT_MS + 1000);
+        h.sweep_once(now_ms() + PRESENCE_TIMEOUT_MS + 1000);
         // After expiry the recipient can still replay it and nobody else can.
         assert!(h.visible(&e, &a));
         assert!(!h.visible(&e, &b));
