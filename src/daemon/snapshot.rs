@@ -76,6 +76,8 @@ fn to_json(st: &State, budget: usize) -> Value {
             json!({
                 "id": id,
                 "cwd": s.cwd,
+                "root": s.repo.as_ref().map(|r| &r.root),
+                "repo": s.repo.as_ref().map(|r| &r.id),
                 "task": s.task,
                 "idle_ms": s.last_active.elapsed().as_millis() as u64,
                 "seen": s.seen,
@@ -162,7 +164,16 @@ fn from_json(v: &Value) -> State {
         let sess = st.sess(id);
         if let Some(c) = s["cwd"].as_str() {
             sess.cwd = Some(PathBuf::from(c));
-            sess.repo = crate::repo::find(Path::new(c));
+            // The repository the session had pinned, else (an older snapshot) found from its cwd.
+            let pinned = s["root"]
+                .as_str()
+                .zip(s["repo"].as_str())
+                .and_then(|(root, id)| {
+                    crate::repo::find(Path::new(root))
+                        .filter(|f| f.root == Path::new(root))
+                        .map(|f| crate::repo::RepoInfo { id: id.into(), ..f })
+                });
+            sess.repo = pinned.or_else(|| crate::repo::find(Path::new(c)));
         }
         sess.task = s["task"].as_str().unwrap_or("").to_string();
         // A snapshot from before `seen` existed: treat its sessions as seen, as that daemon did.
@@ -207,9 +218,12 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     fn dir() -> PathBuf {
+        // A counter too: parallel tests can read the same clock value.
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let d = std::env::temp_dir().join(format!(
-            "wh-snap-{}-{}",
+            "wh-snap-{}-{}-{}",
             std::process::id(),
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -275,6 +289,33 @@ mod tests {
         assert_eq!(back.ack_point(), Some(39));
         // Nothing left: a later start begins empty.
         assert!(load(&d).sessions.is_empty());
+    }
+
+    #[test]
+    fn restore_keeps_the_pinned_repository() {
+        let d = dir();
+        let root = d.join("repo");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        // The cwd is in a nested checkout with its own config, which a fresh find would pick.
+        std::fs::create_dir_all(root.join("sub/.git")).unwrap();
+        std::fs::write(
+            root.join("sub/.git/config"),
+            "[wormhole]\n\trepoid = example.com/other/x\n",
+        )
+        .unwrap();
+        let mut st = State::default();
+        let s = st.sess("s1");
+        s.cwd = Some(root.join("sub"));
+        s.repo = Some(crate::repo::RepoInfo {
+            id: "example.com/team/proj".into(),
+            root: root.clone(),
+            branch: "main".into(),
+        });
+        save(&st, &d).unwrap();
+        let back = load(&d);
+        let r = back.sessions["s1"].repo.clone().unwrap();
+        assert_eq!((r.id.as_str(), r.root), ("example.com/team/proj", root));
     }
 
     #[test]

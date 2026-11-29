@@ -4,6 +4,7 @@
 mod deleg;
 mod hooks;
 mod log;
+mod shell;
 mod shrink;
 mod snapshot;
 pub use hooks::{STALE_DAEMON, STALE_HUB};

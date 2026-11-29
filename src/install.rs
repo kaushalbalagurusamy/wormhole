@@ -3,6 +3,10 @@
 use serde_json::{json, Value};
 use std::path::Path;
 
+/// Tools whose `PreToolUse` reaches the daemon. Claude Code matches it as an unanchored
+/// regex, so it is anchored here.
+pub const PRE_TOOL_MATCHER: &str = "^(Edit|Write|MultiEdit|NotebookEdit|Bash|Read)$";
+
 /// The text `wormhole install` prints.
 pub fn render(project: &Path, exe: &Path, http_port: u16, socket: &Path, token: &str) -> String {
     let url = format!("http://127.0.0.1:{http_port}/hook");
@@ -14,7 +18,9 @@ pub fn render(project: &Path, exe: &Path, http_port: u16, socket: &Path, token: 
             // SessionStart does not accept HTTP hooks, so it runs the command form.
             "SessionStart": [{"hooks": [{"type": "command", "command": exe, "args": ["hook", "--socket", sock], "timeout": 5}]}],
             "UserPromptSubmit": [{"hooks": http}],
-            "PreToolUse": [{"matcher": "^(Edit|Write|MultiEdit|NotebookEdit)$", "hooks": http}],
+            // Bash and Read too: bypass contracts cover them, and Bash needs a before point
+            // for the shell-edit snapshot (issues #25, #26).
+            "PreToolUse": [{"matcher": PRE_TOOL_MATCHER, "hooks": http}],
             "PostToolUse": [{"matcher": "*", "hooks": http}],
             "SessionEnd": [{"hooks": http}],
         }
@@ -82,7 +88,7 @@ mod tests {
         }
         assert_eq!(
             hooks["PreToolUse"][0]["matcher"],
-            "^(Edit|Write|MultiEdit|NotebookEdit)$"
+            "^(Edit|Write|MultiEdit|NotebookEdit|Bash|Read)$"
         );
         assert_eq!(mcp["mcpServers"]["wormhole"]["command"], "/bin/wormhole");
         assert_eq!(mcp["mcpServers"]["wormhole"]["args"][0], "mcp-channel");
@@ -90,5 +96,28 @@ mod tests {
         // The token is a secret: the snippet goes in the git-ignored local settings file.
         assert!(out.contains("settings.local.json"));
         assert!(out.contains("chmod 600"), "{out}");
+    }
+
+    /// The matcher as Claude Code reads it: an anchored alternation of exact tool names.
+    #[test]
+    fn install_matcher_covers_bash_and_read() {
+        let inner = PRE_TOOL_MATCHER
+            .strip_prefix("^(")
+            .and_then(|m| m.strip_suffix(")$"))
+            .expect("anchored alternation");
+        let names: Vec<&str> = inner.split('|').collect();
+        for t in ["Edit", "Write", "MultiEdit", "NotebookEdit", "Bash", "Read"] {
+            assert!(names.contains(&t), "{t}");
+        }
+        for t in [
+            "NotebookRead",
+            "Grep",
+            "Glob",
+            "BashOutput",
+            "mcp__wormhole__wormhole_send",
+        ] {
+            assert!(!names.contains(&t), "{t}");
+        }
+        assert!(inner.chars().all(|c| c.is_ascii_alphanumeric() || c == '|'));
     }
 }

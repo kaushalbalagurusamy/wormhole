@@ -54,6 +54,8 @@ pub(crate) struct Sess {
     /// Leases taken with the lease tool (not by an edit); their expiry is reported.
     pub explicit: std::collections::HashSet<(String, String)>,
     pub reads: HashMap<(String, String), u64>,
+    /// `git status` snapshots taken before `Bash` calls, oldest first.
+    pub shell: VecDeque<super::shell::Snap>,
     pub inbox: VecDeque<Notice>,
     pub dropped: usize,
     pub subs: Vec<mpsc::UnboundedSender<Value>>,
@@ -72,6 +74,7 @@ impl Sess {
             tokens: HashMap::new(),
             explicit: std::collections::HashSet::new(),
             reads: HashMap::new(),
+            shell: VecDeque::new(),
             inbox: VecDeque::new(),
             dropped: 0,
             subs: Vec::new(),

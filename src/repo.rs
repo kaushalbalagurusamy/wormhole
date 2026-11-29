@@ -65,6 +65,50 @@ fn git_dir(dotgit: &Path) -> Option<PathBuf> {
     })
 }
 
+/// The canonical common git dir of the session's own checkout at `root`: its `.git`
+/// directory, or for a linked worktree the dir its admin dir's `commondir` names.
+fn session_common_dir(root: &Path) -> Option<PathBuf> {
+    let dotgit = root.join(".git");
+    let gitdir = git_dir(&dotgit)?;
+    let common = if dotgit.is_dir() {
+        gitdir
+    } else {
+        std::fs::read_to_string(gitdir.join("commondir"))
+            .map(|c| gitdir.join(c.trim()))
+            .unwrap_or(gitdir)
+    };
+    std::fs::canonicalize(common).ok()
+}
+
+/// Does `wt` look like a linked worktree of the repository checked out at `root`: its `.git`
+/// a regular file naming a direct child of the session's real `<common>/worktrees/`, whose
+/// `commondir` resolves to that common dir and whose `gitdir` points back at `wt/.git`?
+/// This refuses a `.git` directory and an admin dir outside `worktrees/`, but it cannot tell
+/// an admin dir git made from one an agent wrote into `worktrees/`. So it only chooses an
+/// extra, worktree-relative spelling; callers still check the session-root spelling.
+pub fn registered_worktree_of(wt: &Path, root: &Path) -> bool {
+    let dotgit = wt.join(".git");
+    // Only the session's own root may have a `.git` directory.
+    if !std::fs::symlink_metadata(&dotgit).is_ok_and(|m| m.file_type().is_file()) {
+        return false;
+    }
+    let canon = |p: PathBuf| std::fs::canonicalize(p).ok();
+    let (Some(common), Some(admin)) = (session_common_dir(root), git_dir(&dotgit).and_then(canon))
+    else {
+        return false;
+    };
+    if admin.parent() != Some(common.join("worktrees").as_path()) {
+        return false;
+    }
+    let read = |name: &str| {
+        std::fs::read_to_string(admin.join(name))
+            .ok()
+            .map(|v| admin.join(v.trim()))
+            .and_then(canon)
+    };
+    read("commondir") == Some(common.clone()) && read("gitdir") == canon(dotgit)
+}
+
 /// `key` in `[section]` of a git config file, compared as git does: section and key names
 /// without case, a quoted subsection exactly.
 fn config_value(config: &str, section: &str, key: &str) -> Option<String> {
