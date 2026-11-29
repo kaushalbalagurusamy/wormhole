@@ -38,7 +38,9 @@ This spec depends on that design in three places:
 ## Who owns the files this touches
 
 Sister branches have claimed these files. This spec names the claimant and doesn't propose a conflicting edit.
-Implement each change below only after the claimant's branch has merged, or on top of it.
+Implement each change below only after the claimant's branch has merged, or on top of it. "W1" means the branches
+`fix/1-deny-first-conflict`, `fix/2-3-lease-release-stale-sessions` and `fix/23-long-messages`. "W2" means the
+branch fixing #4, #5, #10, #13 and #14.
 
 | File | Claimant and region | Changes this spec needs there |
 |---|---|---|
@@ -99,11 +101,16 @@ worktree's own root is not stated; it is an open question.
 **A plus C.** Make D a documentation line now.
 
 - `tool_path` (`src/daemon/hooks.rs:307-330`): call `repo::find` on the edited file's nearest existing ancestor.
-  When the found `id` equals the session repo's `id`, return `(id, canonical_relative(found.root, cwd, file))`.
-  Otherwise return `None` as today. The rule: **the path is always relative to the file's own worktree root.** That
-  covers the sibling case, and the nested case too, where today's prefix match would otherwise succeed with
-  `.worktrees/f/...`. Every consumer then gets the same path: the lease check, the deny-first key from #1, the
-  protection check, and activity.
+  Canonicalise that ancestor first, so a symlinked path finds the `.git` it really lives under. When the found
+  `id` equals the session repo's `id`, return `(id, canonical_relative(found.root, cwd, file))`. The rule: **the
+  path is relative to the file's own worktree root.** That covers the sibling case, and the nested case too, where
+  today's prefix match would otherwise succeed with `.worktrees/f/...`.
+- Fallback, so nothing that works today regresses: when the ids differ, **and** the file is under the session root,
+  use today's resolution (`canonical_relative(session root, ...)`). This keeps submodules, vendored checkouts and
+  nested worktrees of a no-origin repo (whose `local:<dir>` ids differ) lease-checked and protection-checked as
+  they are now. When the ids differ and the file is outside the session root, return `None`.
+- Every consumer then gets the same path: the lease check, the deny-first key from #1, the protection check, and
+  activity.
 - `is_protected` (`src/daemon/hooks.rs:332-344`) takes the case-sensitivity flag from the session root. It should
   take it from the root the path was resolved against. Pass that root along with the path.
 - C: `lease_check` returns `{}` at `src/daemon/hooks.rs:428-430`. Instead, return the one-line notice in
@@ -132,8 +139,12 @@ Add a test file `tests/worktree_paths.rs`. It uses the `tests/common` helpers (`
    `additionalContext` contains "not lease-checked", and there is no decision.
 5. `bypass_does_not_extend_to_sibling_worktree`: under a full-bypass contract, a sibling-worktree edit gets no
    `allow` (this pins the conservative choice until the owner decides otherwise).
-6. `local_repo_without_origin_stays_unmatched`: no origin, two worktrees. You get the notice from test 4, not a
-   lease under the wrong id.
+6. `local_repo_without_origin_sibling_gets_notice`: no origin, a sibling worktree. You get the notice from test 4,
+   not a lease under the wrong id.
+7. `local_repo_without_origin_nested_keeps_todays_path`: no origin, a nested worktree. The edit is lease-checked
+   under today's path (`.worktrees/f/src/lib.rs`), so this pins the fallback.
+8. `submodule_edit_keeps_todays_path`: a file inside a submodule (its own `.git`, a different id) under the session
+   root is lease-checked as today.
 
 ## 2. Issue #25: shell edits get past lease checks
 
@@ -163,6 +174,13 @@ Add a test file `tests/worktree_paths.rs`. It uses the `tests/common` helpers (`
 
 **1 plus 3 now.** Add 2 only for protected paths, later, if 1 proves too late in practice.
 
+- **What counts as changed:** a path whose file state (exists, size, mtime) differs between the two snapshots. The
+  git status list only *nominates* the paths to stat, before and after; the status codes are never compared.
+  `git add`, `git commit`, `git stash` and `git reset --soft` change status codes without touching a working-tree
+  file, so they report nothing. `git stash`, `git checkout -- f` and `git reset --hard` do rewrite files, and they
+  report them. That is correct: the file changed under any lease on it.
+- **Which roots:** only the worktree that the hook's `cwd` resolves to. Shell edits into a sibling worktree by
+  absolute path stay invisible. That is a known limit, and it is listed with the open questions.
 - After-the-fact handling of each changed path, using the same resolution as #24, follows the issue's "Done when"
   (the same warning and activity report as an Edit, after the call at the latest):
   - The lease is free: acquire it for this session (as an Edit would at `PreToolUse`), so teammates see it.
@@ -200,6 +218,13 @@ New `tests/shell_edits.rs`. A test drives a `PreToolUse(Bash)` body (a new `pre_
 6. `no_snapshot_no_report`: a `PostToolUse(Bash)` with no `PreToolUse` reports nothing and doesn't fail.
 7. `command_text_never_leaves_the_machine`: the hub's event for test 1 doesn't contain the command string.
 8. `background_bash_is_not_snapshotted`.
+9. `git_add_and_commit_report_no_edits`: staging and committing an already-edited file between the two calls
+   reports no edit, takes no lease and warns no holder. Only today's `git commit` activity is recorded.
+10. Latency (benchmark, not a test): add `PreToolUse(Bash)` and `PostToolUse(Bash)` rows **with the snapshot** to
+    `scripts/bench.sh`, on this repo and on a repo of about 10,000 tracked files. Gate: p95 under 50 ms each on
+    localhost. This is separate from #26's sub-millisecond gate, which measures the hook call with no snapshot. If
+    the gate fails, the snapshot runs only when the session's repo has at least one lease held by another session
+    (the daemon can learn this from the hub snapshot).
 
 ## 3. Issue #26: bypass can't cover Bash or Read
 
@@ -246,6 +271,12 @@ Side effects to handle in the same change:
   never gets a `PostToolUse`, therefore holds the updater back for up to `TOOL_CALL_STALE`, 600 s
   (`src/daemon/updater.rs:16`, `46-50`). This already happens for edit tools today. It's acceptable, but should be
   noted in `docs/design.md`. Also register `PostToolUseFailure` if it accepts HTTP hooks (open question 4).
+- Body-level refusals now reach Bash and Read. A body that can't be read, parsed or reduced is denied before the
+  tool name is known (`src/daemon/hooks.rs:67-73`, `104-118`), and the reason says "The edit was refused". Keep the
+  deny: the daemon can't tell which tool it was. But reword it to "The tool call was refused", and add a test that
+  an oversized Bash body gets that reason. A Bash `command` over 4 KiB arrives blanked by the shrinker, so it gets
+  no `allow`, even under a contract, and prompts as usual. That is the safe direction, but it should be stated in
+  `docs/design.md`.
 - `docs/design.md:193-194` should say that Bash and Read pass through `PreToolUse` and get no decision outside a
   contract.
 
@@ -320,6 +351,11 @@ sync `expire`: `expire` returns the closed list and the caller sends. Use the ex
 later `wormhole_result` is rejected with "no open request" (`src/hub/store.rs:828-829`). The tool error should then
 read "the contract already closed: <reason>". `deleg.rs` is unclaimed.
 
+The step-budget close runs inside the `PreToolUse` answer path (`src/daemon/deleg.rs:747-758`), not in the sweep.
+Its result must not delay the hook answer. Queue it (fire-and-forget through `send_up`, the way read receipts are
+sent at `src/daemon/hooks.rs:286-294`), or push it onto a pending list that the next `sweep` tick (250 ms,
+`src/daemon/deleg.rs:472-477`) sends. The second option keeps one sending path for both closes and is preferred.
+
 Tests (`tests/delegation_close_result.rs`): `ttl_close_posts_failed_result_to_sender`,
 `step_budget_close_posts_failed_result`, `late_result_after_timeout_is_rejected_with_reason`,
 `timeout_result_releases_contract_leases`.
@@ -337,6 +373,10 @@ Tests (`tests/delegation_close_result.rs`): `ttl_close_posts_failed_result_to_se
   (`HOLD_CURSOR_MS`, `src/daemon/state.rs:17`).
 - A daemon whose cursor is ahead of the hub's head lowers its cursor to the head (`src/daemon/mod.rs:400-405`).
   Nothing handles a cursor that is *behind* the oldest kept event.
+- The head is `MAX(seq)` of the rows that remain (`src/hub/store.rs:337-343`). If pruning ever emptied the table,
+  the head would read 0, and every daemon would take that for a hub reset. `AUTOINCREMENT` keeps new seqs above
+  the old ones, so nothing would be replayed twice, but the reset path would run for no reason.
+- `cursors` holds only `key, seq` (`src/hub/store.rs:67`), with no time a peer was last seen.
 
 ### Options
 
@@ -356,8 +396,14 @@ session's inbox: "events before <time> were pruned; some messages may be missing
 silently. `leases`, `delegations` and `session_owners` aren't events and aren't pruned. Owners: `src/hub/mod.rs`
 and `src/daemon/mod.rs` (W1, W2); `store.rs` is unclaimed.
 
+Schema change: add `seen INTEGER NOT NULL DEFAULT 0` (in ms) to `cursors`, updated whenever `set_cursor` runs
+(`src/hub/mod.rs:456`). Because `CREATE TABLE IF NOT EXISTS` doesn't add columns to an existing table, this needs an
+`ALTER TABLE` migration on open. Rows with `seen = 0` (from before the upgrade) hold the floor for one max_age after
+the upgrade, then lapse. The prune always keeps the newest event, so the head never falls back to 0.
+
 Tests (`tests/retention.rs`): `old_events_pruned_after_max_age`, `active_cursor_holds_the_floor`,
-`stale_peer_does_not_hold_the_floor`, `daemon_behind_floor_gets_gap_notice`, `zero_max_age_keeps_everything`.
+`stale_peer_does_not_hold_the_floor`, `daemon_behind_floor_gets_gap_notice`, `zero_max_age_keeps_everything`,
+`prune_keeps_the_newest_event_so_head_never_resets`, `cursor_seen_column_migrates_an_old_database`.
 
 ## Suggested order
 
@@ -380,16 +426,24 @@ full suite.
    decides whether #25 can cover it.
 4. **`PostToolUseFailure`.** Does it accept `http` hooks, and does it carry `tool_use_id`? A failed `sed` may still
    have written files, and only this event would clear the in-flight entry and take the after-snapshot.
-5. **Subagents.** Do subagent tool calls carry the parent's `session_id` with a different `cwd`? If so, one
-   session flips between repos on each hook (`src/daemon/hooks.rs:243-248`), and leases are shared between parent
-   and subagent.
+5. **Subagents.** The hooks reference says: "When a subagent calls a tool, tool events such as `PreToolUse` and
+   `PostToolUse` fire the same configured hooks as in the main conversation, and the input carries the `agent_id`
+   and `agent_type` common input fields". It doesn't say whether `session_id` is the parent's. If it is, and a
+   subagent works in another worktree, then one session flips between repos on each hook
+   (`src/daemon/hooks.rs:243-248`). Per-session `repo` state is then the wrong place for #24's lookup. #24 avoids
+   the issue by resolving from the file, not from the session's `repo`. #25's snapshot would need to be keyed on
+   `(session, agent_id, tool_use_id)`. Leases are shared between parent and subagent either way.
 6. **`settings.local.json` in linked worktrees.** Does "the git repository root" mean the worktree's own root? If
    so, a session started in a worktree that `join.sh` never touched has no wormhole hooks (#24, option D).
-7. **Deny in `acceptEdits`, auto and `bypassPermissions` modes.** This is still unverified, as W1's #1 notes. The
-   permissions page says a hook-blocked call "stays blocked" in setups with a built-in guard, and that in other
-   setups a mod "can approve a call that a `PreToolUse` hook blocked". The modes themselves need a real-session
-   check.
-8. **Ignored protected files and shell edits.** `git status` doesn't list ignored files, so a `sed -i .env` is
+7. **Deny in `acceptEdits`, auto and `bypassPermissions` modes (mostly answered).** The hooks guide
+   (<https://code.claude.com/docs/en/hooks-guide>, "Hooks and permission modes") says: "a hook that returns
+   `permissionDecision: "deny"` blocks the tool even in `bypassPermissions` mode or with
+   `--dangerously-skip-permissions`. `PreToolUse` hooks fire before any permission-mode check, in every permission
+   mode, including `dontAsk`." The remaining caveat is from the permissions page: without managed settings or a
+   Team/Enterprise login, an installed mod that handles `tool.check` "can approve a call that a `PreToolUse` hook
+   blocked". This was passed to W1 for #1. A one-off real-session check is still worthwhile.
+8. **Ignored protected files, and shell edits in other worktrees.** A `sed -i` into a sibling worktree by absolute path is outside the snapshot root, so #25 misses it too.
+   **Ignored protected files.** `git status` doesn't list ignored files, so a `sed -i .env` is
    missed by #25. Is option 4 (a watcher) worth it for protected globs only?
 9. **Rate-limit and retention defaults (owner).** 10 Delegate per minute, 5 pending, 60 Send per minute, 30 days.
 10. **`failed` versus a new `expired` status (owner)** for a contract that closes on time or steps.
