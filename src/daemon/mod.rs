@@ -410,6 +410,8 @@ async fn run_connection(d: &Arc<Daemon>, ws: Ws) -> bool {
     }
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Up>();
     *d.link.out.lock().unwrap() = Some(out_tx);
+    // Only now can an ack reach this connection, so resend the cursor from here.
+    d.st.lock().unwrap().acked = None;
     d.link.generation.fetch_add(1, Ordering::SeqCst);
     d.link.connected.store(true, Ordering::SeqCst);
 
@@ -425,6 +427,7 @@ async fn run_connection(d: &Arc<Daemon>, ws: Ws) -> bool {
     };
 
     let mut ping = tokio::time::interval(Duration::from_secs(15));
+    let mut ack = tokio::time::interval(Duration::from_secs(1));
     let mut last_rx = Instant::now();
     loop {
         tokio::select! {
@@ -440,11 +443,14 @@ async fn run_connection(d: &Arc<Daemon>, ws: Ws) -> bool {
                 match frame {
                     Some(Ok(Message::Text(t))) => match serde_json::from_str::<Down>(&t) {
                         Ok(Down::Event { event }) => {
-                            let (fresh, ack) = {
+                            let (fresh, first) = {
                                 let mut st = d.st.lock().unwrap();
-                                (st.apply(&event), st.ack_point())
+                                let fresh = st.apply(&event);
+                                // The first ack on a connection goes out at once: a hub with no
+                                // cursor for this machine would resume a restart from its head.
+                                (fresh, st.acked.is_none().then(|| st.ack_due()).flatten())
                             };
-                            if let Some(seq) = ack {
+                            if let Some(seq) = first {
                                 d.send_up(Up::Ack { seq });
                             }
                             // Answering needs the hub's reply, which this loop delivers.
@@ -462,6 +468,14 @@ async fn run_connection(d: &Arc<Daemon>, ws: Ws) -> bool {
                     },
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                     Some(Ok(_)) => {}
+                }
+            }
+            // One cursor write per second at most, not one per event per daemon. A cursor
+            // up to a second old only means a restarted daemon replays that second.
+            _ = ack.tick() => {
+                let due = d.st.lock().unwrap().ack_due();
+                if let Some(seq) = due {
+                    d.send_up(Up::Ack { seq });
                 }
             }
             _ = ping.tick() => {
