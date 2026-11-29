@@ -83,7 +83,39 @@ CREATE TABLE IF NOT EXISTS team_log (
     text TEXT NOT NULL, data TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS team_log_repo ON team_log (repo, seq);
+PRAGMA secure_delete = ON;
+CREATE TABLE IF NOT EXISTS private_keys (
+    user TEXT NOT NULL, machine TEXT NOT NULL, public TEXT NOT NULL,
+    first_seen INTEGER NOT NULL, updated INTEGER NOT NULL,
+    PRIMARY KEY (user, machine)
+);
+CREATE TABLE IF NOT EXISTS private_items (
+    seq INTEGER NOT NULL, id TEXT NOT NULL, ts INTEGER NOT NULL,
+    from_session TEXT NOT NULL, from_user TEXT NOT NULL, from_machine TEXT NOT NULL,
+    from_public TEXT NOT NULL,
+    to_target TEXT NOT NULL, to_user TEXT NOT NULL, to_machine TEXT NOT NULL,
+    expires INTEGER NOT NULL, burn INTEGER NOT NULL, ct TEXT NOT NULL,
+    PRIMARY KEY (seq, to_machine)
+);
 ";
+
+/// One sealed private item as the hub stores it, for one recipient machine.
+#[derive(Clone, Debug, PartialEq, Default, serde::Serialize)]
+pub struct PrivateRow {
+    pub seq: u64,
+    pub id: String,
+    pub from_session: String,
+    pub from_user: String,
+    pub from_machine: String,
+    pub from_public: String,
+    #[serde(skip)]
+    pub to_target: String,
+    pub to_user: String,
+    pub to_machine: String,
+    pub expires: u64,
+    pub burn: bool,
+    pub ct: String,
+}
 
 /// Most bytes of serialised entries in one `Log` answer.
 pub const LOG_MAX_BYTES: usize = 256 * 1024;
@@ -1007,6 +1039,156 @@ impl Store {
         let now = clamp_now(now);
         self.query_leases("expires > ?1", [now as i64])
     }
+
+    /// Store `public` as the key of `user@machine`. A changed key drops the items sealed for
+    /// the old one. True if the key changed (or is new).
+    pub fn key_put(
+        &mut self,
+        user: &str,
+        machine: &str,
+        public: &str,
+        now: u64,
+    ) -> rusqlite::Result<bool> {
+        let old = self.key_of(user, machine)?;
+        if old.as_deref() == Some(public) {
+            return Ok(false);
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        if old.is_some() {
+            self.conn.execute(
+                "DELETE FROM private_items WHERE to_user = ?1 AND to_machine = ?2",
+                [user, machine],
+            )?;
+        }
+        let now = clamp_now(now) as i64;
+        self.conn.execute(
+            "INSERT INTO private_keys (user, machine, public, first_seen, updated) VALUES (?1, ?2, ?3, ?4, ?4) ON CONFLICT(user, machine) DO UPDATE SET public = excluded.public, updated = excluded.updated",
+            rusqlite::params![user, machine, public, now],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub fn key_of(&self, user: &str, machine: &str) -> rusqlite::Result<Option<String>> {
+        use rusqlite::OptionalExtension;
+        self.conn
+            .query_row(
+                "SELECT public FROM private_keys WHERE user = ?1 AND machine = ?2",
+                [user, machine],
+                |r| r.get(0),
+            )
+            .optional()
+    }
+
+    /// `(machine, public)` of every key row of `user`.
+    pub fn keys_of_user(&self, user: &str) -> rusqlite::Result<Vec<(String, String)>> {
+        let mut st = self.conn.prepare_cached(
+            "SELECT machine, public FROM private_keys WHERE user = ?1 ORDER BY machine",
+        )?;
+        let rows = st.query_map([user], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect()
+    }
+
+    /// Machines `user` has bound sessions on.
+    pub fn machines_of_user(&self, user: &str) -> rusqlite::Result<Vec<String>> {
+        let mut st = self.conn.prepare_cached(
+            "SELECT DISTINCT machine FROM session_owners WHERE user = ?1 ORDER BY machine",
+        )?;
+        let rows = st.query_map([user], |r| r.get(0))?;
+        rows.collect()
+    }
+
+    /// `user@machine` of every key row.
+    pub fn key_machines(&self) -> rusqlite::Result<Vec<String>> {
+        let mut st = self
+            .conn
+            .prepare_cached("SELECT user, machine FROM private_keys ORDER BY user, machine")?;
+        let rows = st.query_map([], |r| {
+            Ok(format!(
+                "{}@{}",
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?
+            ))
+        })?;
+        rows.collect()
+    }
+
+    /// Append the `msg.private` event and its item rows in one step; each row takes the
+    /// event's seq.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_private(
+        &mut self,
+        ts: u64,
+        user: &str,
+        machine: &str,
+        session: &str,
+        data: Value,
+        rows: &[PrivateRow],
+    ) -> rusqlite::Result<Event> {
+        let tx = self.conn.unchecked_transaction()?;
+        let e = self.append(ts, "msg.private", user, machine, session, data)?;
+        for r in rows {
+            self.conn.execute(
+                "INSERT INTO private_items (seq, id, ts, from_session, from_user, from_machine, from_public, to_target, to_user, to_machine, expires, burn, ct) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                rusqlite::params![
+                    e.seq as i64, r.id, ts as i64, r.from_session, r.from_user, r.from_machine,
+                    r.from_public, r.to_target, r.to_user, r.to_machine,
+                    clamp_now(r.expires) as i64, r.burn, r.ct
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(e)
+    }
+
+    /// The live item `seq` sealed for `user@machine`.
+    pub fn private_get(
+        &self,
+        seq: u64,
+        user: &str,
+        machine: &str,
+        now: u64,
+    ) -> rusqlite::Result<Option<PrivateRow>> {
+        use rusqlite::OptionalExtension;
+        self.conn
+            .query_row(
+                "SELECT seq, id, from_session, from_user, from_machine, from_public, to_target, to_user, to_machine, expires, burn, ct FROM private_items WHERE seq = ?1 AND to_user = ?2 AND to_machine = ?3 AND expires > ?4",
+                rusqlite::params![seq.min(MAX_TIME) as i64, user, machine, clamp_now(now) as i64],
+                |r| {
+                    Ok(PrivateRow {
+                        seq: r.get::<_, i64>(0)? as u64,
+                        id: r.get(1)?,
+                        from_session: r.get(2)?,
+                        from_user: r.get(3)?,
+                        from_machine: r.get(4)?,
+                        from_public: r.get(5)?,
+                        to_target: r.get(6)?,
+                        to_user: r.get(7)?,
+                        to_machine: r.get(8)?,
+                        expires: r.get::<_, i64>(9)? as u64,
+                        burn: r.get(10)?,
+                        ct: r.get(11)?,
+                    })
+                },
+            )
+            .optional()
+    }
+
+    /// Delete `user@machine`'s copy of item `seq` if it burns on read.
+    pub fn private_ack(&self, seq: u64, user: &str, machine: &str) -> rusqlite::Result<usize> {
+        self.conn.execute(
+            "DELETE FROM private_items WHERE seq = ?1 AND to_user = ?2 AND to_machine = ?3 AND burn = 1",
+            rusqlite::params![seq.min(MAX_TIME) as i64, user, machine],
+        )
+    }
+
+    /// Delete items whose expiry is at or before `now`.
+    pub fn private_expire(&self, now: u64) -> rusqlite::Result<usize> {
+        self.conn.execute(
+            "DELETE FROM private_items WHERE expires <= ?1",
+            [clamp_now(now) as i64],
+        )
+    }
 }
 
 #[cfg(test)]
@@ -1512,5 +1694,66 @@ mod tests {
         let t2 = granted(s.acquire(0, &h("A"), "r", "f", 1000).unwrap()).token;
         assert!(t2 > t1);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn private_keys_and_items_round_trip_expire_and_burn() {
+        let mut s = Store::open_memory().unwrap();
+        let (k1, k2) = ("a".repeat(64), "b".repeat(64));
+        assert!(s.key_put("bob", "mb", &k1, 1).unwrap());
+        assert!(!s.key_put("bob", "mb", &k1, 2).unwrap());
+        s.bind_session("s2", "bob", "mc").unwrap();
+        assert_eq!(
+            s.keys_of_user("bob").unwrap(),
+            vec![("mb".into(), k1.clone())]
+        );
+        assert_eq!(s.machines_of_user("bob").unwrap(), vec!["mc".to_string()]);
+        assert_eq!(s.key_machines().unwrap(), vec!["bob@mb".to_string()]);
+        let row = |burn| PrivateRow {
+            id: "0".repeat(32),
+            from_user: "alice".into(),
+            to_user: "bob".into(),
+            to_machine: "mb".into(),
+            expires: 1000,
+            burn,
+            ct: "ab".into(),
+            ..Default::default()
+        };
+        let e = s
+            .send_private(10, "alice", "ma", "s1", serde_json::json!({}), &[row(true)])
+            .unwrap();
+        assert_eq!(e.kind, "msg.private");
+        let got = s.private_get(e.seq, "bob", "mb", 10).unwrap().unwrap();
+        assert_eq!((got.seq, got.ct.as_str()), (e.seq, "ab"));
+        assert!(s.private_get(e.seq, "bob", "other", 10).unwrap().is_none());
+        assert!(s.private_get(e.seq, "eve", "mb", 10).unwrap().is_none());
+        assert!(s.private_get(e.seq, "bob", "mb", 1000).unwrap().is_none());
+        assert_eq!(s.private_ack(e.seq, "eve", "mb").unwrap(), 0);
+        assert_eq!(s.private_ack(e.seq, "bob", "mb").unwrap(), 1);
+        // A kept item survives the ack and goes at expiry; a new key drops undelivered items.
+        let e = s
+            .send_private(
+                10,
+                "alice",
+                "ma",
+                "s1",
+                serde_json::json!({}),
+                &[row(false)],
+            )
+            .unwrap();
+        assert_eq!(s.private_ack(e.seq, "bob", "mb").unwrap(), 0);
+        assert_eq!(s.private_expire(999).unwrap(), 0);
+        assert_eq!(s.private_expire(1000).unwrap(), 1);
+        s.send_private(
+            10,
+            "alice",
+            "ma",
+            "s1",
+            serde_json::json!({}),
+            &[row(false)],
+        )
+        .unwrap();
+        assert!(s.key_put("bob", "mb", &k2, 3).unwrap());
+        assert_eq!(s.private_expire(u64::MAX).unwrap(), 0);
     }
 }

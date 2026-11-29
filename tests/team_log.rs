@@ -721,6 +721,7 @@ async fn a_log_limit_of_zero_is_refused_at_start() {
         log_max_entries: 0,
         log_max_age_secs: wormhole::hub::DEFAULT_LOG_MAX_AGE_SECS,
         target_file: None,
+        private_log_row: true,
     })
     .await;
     match r {

@@ -50,6 +50,10 @@ enum Cmd {
         /// File holding the commit SHA daemons are told to run. Re-read about twice a second.
         #[arg(long)]
         target_file: Option<PathBuf>,
+        /// Do not write a metadata row (sender, recipients, size, expiry) to the team log for
+        /// private messages.
+        #[arg(long)]
+        no_private_log_row: bool,
     },
     /// Run the per-machine daemon.
     Daemon {
@@ -87,6 +91,26 @@ enum Cmd {
         /// Refuse targets that are not this commit or its descendants (on top of the built-in minimum).
         #[arg(long, value_name = "SHA", requires = "auto_update")]
         update_floor: Option<String>,
+        /// A private-lane key seen for the first time: `tofu` pins it, `manual` refuses until
+        /// `wormhole keys accept`.
+        #[arg(long, default_value = "tofu", value_parser = ["tofu", "manual"])]
+        private_first_key: String,
+        /// Default expiry of a private message sent from this machine.
+        #[arg(long, default_value_t = 86_400)]
+        private_ttl_secs: u64,
+        /// Keep private items at the hub after this machine reads them (until they expire).
+        #[arg(long)]
+        private_keep_after_read: bool,
+        /// Return a read private item's text instead of writing it to a 0600 file.
+        #[arg(long)]
+        private_inline: bool,
+    },
+    /// This machine's private-lane key and the keys it has pinned.
+    Keys {
+        #[command(subcommand)]
+        cmd: Option<KeysCmd>,
+        #[arg(long, global = true)]
+        socket: Option<PathBuf>,
     },
     /// Print the commit this binary was built from.
     Version,
@@ -129,6 +153,13 @@ enum Cmd {
 }
 
 #[derive(Subcommand)]
+enum KeysCmd {
+    /// Pin the key the hub now has for `<user>@<machine>`, after checking its fingerprint
+    /// with them.
+    Accept { who: String },
+}
+
+#[derive(Subcommand)]
 enum DelegationCmd {
     /// Refuse every delegated task and close the open contracts until `resume`.
     Revoke {
@@ -168,6 +199,7 @@ async fn main() {
             log_max_entries,
             log_max_age_days,
             target_file,
+            no_private_log_row,
         } => {
             let identity = match identity.as_str() {
                 "tailscale" => hub::identity::IdentityConfig::Tailscale { bin: tailscale_bin },
@@ -189,6 +221,7 @@ async fn main() {
                 log_max_entries,
                 log_max_age_secs: log_max_age_days.saturating_mul(86_400),
                 target_file,
+                private_log_row: !no_private_log_row,
             })
             .await
             {
@@ -213,6 +246,10 @@ async fn main() {
             auto_update,
             update_cargo,
             update_floor,
+            private_first_key,
+            private_ttl_secs,
+            private_keep_after_read,
+            private_inline,
         } => {
             if update_floor
                 .as_deref()
@@ -228,6 +265,16 @@ async fn main() {
             c.lease_ttl = Duration::from_secs(lease_ttl_secs);
             c.extra_roots = tls_ca;
             c.delegation_policy = delegation_policy;
+            c.private = daemon::PrivateConfig {
+                first_key: if private_first_key == "manual" {
+                    daemon::FirstKey::Manual
+                } else {
+                    daemon::FirstKey::Tofu
+                },
+                ttl: Duration::from_secs(private_ttl_secs),
+                burn: !private_keep_after_read,
+                file_out: !private_inline,
+            };
             if let Some(src) = auto_update {
                 match std::env::current_exe() {
                     Ok(bin) => {
@@ -305,6 +352,7 @@ async fn main() {
         Cmd::Delegation {
             cmd: DelegationCmd::Resume { policy },
         } => wormhole::delegation::resume(&policy),
+        Cmd::Keys { cmd, socket } => keys(&socket.unwrap_or_else(default_socket), cmd).await,
         Cmd::McpChannel { socket } => mcp::serve(socket.unwrap_or_else(default_socket)).await,
         Cmd::Hook { socket } => {
             let mut input = String::new();
@@ -352,4 +400,31 @@ async fn main() {
         eprintln!("wormhole: {e}");
         std::process::exit(1);
     }
+}
+
+async fn keys(socket: &std::path::Path, cmd: Option<KeysCmd>) -> Result<(), String> {
+    let mut c = wormhole::local::LocalClient::connect(socket)
+        .await
+        .map_err(|e| format!("wormhole daemon unreachable at {}: {e}", socket.display()))?;
+    let fp = |k: &str| k.chars().take(16).collect::<String>();
+    match cmd {
+        None => {
+            let v = c.call("keys", serde_json::json!({})).await?;
+            let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
+            println!("this machine: {}… {}", s("fingerprint"), s("public"));
+            if let Some(pins) = v["pins"].as_object() {
+                for (who, k) in pins {
+                    let k = k.as_str().unwrap_or("");
+                    println!("{who}: {}… {k}", fp(k));
+                }
+            }
+        }
+        Some(KeysCmd::Accept { who }) => {
+            let v = c
+                .call("keys_accept", serde_json::json!({"who": who}))
+                .await?;
+            println!("pinned {who}: {}…", fp(v["pinned"].as_str().unwrap_or("")));
+        }
+    }
+    Ok(())
 }

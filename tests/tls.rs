@@ -22,6 +22,7 @@ async fn tls_hub(dir: &std::path::Path, files: wormhole::tls::TlsFiles) -> HubHa
         log_max_entries: wormhole::hub::DEFAULT_LOG_MAX_ENTRIES,
         log_max_age_secs: wormhole::hub::DEFAULT_LOG_MAX_AGE_SECS,
         target_file: None,
+        private_log_row: true,
     })
     .await
     .unwrap()
@@ -202,6 +203,7 @@ async fn plaintext_off_the_tailnet_is_refused() {
             log_max_entries: wormhole::hub::DEFAULT_LOG_MAX_ENTRIES,
             log_max_age_secs: wormhole::hub::DEFAULT_LOG_MAX_AGE_SECS,
             target_file: None,
+            private_log_row: true,
         })
         .await;
         assert!(

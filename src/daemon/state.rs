@@ -89,6 +89,9 @@ impl Sess {
 pub(crate) struct State {
     pub sessions: HashMap<String, Sess>,
     pub last_seq: Option<u64>,
+    /// This daemon's `(user, machine)` as the hub named it, to tell which private items are
+    /// sealed for this machine.
+    pub me: (String, String),
 }
 
 pub(crate) fn hms(ms: u64) -> String {
@@ -340,10 +343,104 @@ impl State {
                     }
                 }
             }
+            "msg.private" => self.private_notice(e),
             // Tokens are kept through expiry on purpose: the next edit presents the old token,
             // the hub rejects it (fencing), and the session is told its lease is no longer valid.
             _ => {}
         }
         true
+    }
+}
+
+impl State {
+    /// The notice for a private item sealed for this machine: metadata only, never the body.
+    fn private_notice(&mut self, e: &Event) {
+        let d = &e.data;
+        let for_me = d["to_user"].as_str() == Some(self.me.0.as_str())
+            && d["to_machines"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|m| m.as_str() == Some(self.me.1.as_str())));
+        if !for_me {
+            return;
+        }
+        let to: Option<Target> = serde_json::from_value(d["to"].clone()).ok();
+        let (recipients, to_attr): (Vec<String>, String) = match &to {
+            Some(Target::Session(id)) => (vec![id.clone()], format!("session:{id}")),
+            Some(Target::User(u)) => (self.sessions.keys().cloned().collect(), format!("user:{u}")),
+            _ => return,
+        };
+        let one = |v: &str| text::plain(v, text::MAX_BLOCK);
+        let body = format!(
+            "Private item {} from {}@{} (session {}), {} bytes, expires {}. Read it with wormhole_read_private.",
+            e.seq,
+            one(&e.user),
+            one(&e.machine),
+            one(&e.session),
+            d["bytes"].as_u64().unwrap_or(0),
+            hms(d["expires"].as_u64().unwrap_or(0))
+        );
+        for r in recipients.into_iter().filter(|r| *r != e.session) {
+            let mut attrs = from_attrs(e);
+            attrs.push(("to".into(), to_attr.clone()));
+            attrs.push(("for_you".into(), "yes".into()));
+            self.sess(&r).notify(notice_from(
+                e.seq,
+                e.ts,
+                attrs,
+                "wormhole-private",
+                "private",
+                &body,
+                true,
+            ));
+        }
+    }
+}
+
+#[cfg(test)]
+mod private_tests {
+    use super::*;
+
+    fn ev(to: Value, machines: &[&str]) -> Event {
+        Event {
+            seq: 9,
+            ts: 0,
+            kind: "msg.private".into(),
+            user: "alice".into(),
+            machine: "ma".into(),
+            session: "s1".into(),
+            data: json!({"id": "x", "to": to, "to_user": "bob", "to_machines": machines,
+                "bytes": 96, "expires": 3_600_000, "burn": true}),
+        }
+    }
+
+    #[test]
+    fn private_notice_only_on_recipient_machines_and_without_body() {
+        let mut st = State {
+            me: ("bob".into(), "mb".into()),
+            ..Default::default()
+        };
+        st.sess("s2");
+        st.sess("s3");
+        st.apply(&ev(json!({"kind": "user", "id": "bob"}), &["mb"]));
+        let n = &st.sessions["s2"].inbox[0];
+        assert!(n.block.contains("Private item 9 from alice@ma (session s1), 96 bytes, expires 01:00:00 UTC. Read it with wormhole_read_private."), "{}", n.block);
+        assert_eq!(n.msg_seq, Some(9));
+        assert_eq!(st.sessions["s3"].inbox.len(), 1);
+        let mut other = State {
+            me: ("bob".into(), "mc".into()),
+            ..Default::default()
+        };
+        other.sess("s2");
+        other.apply(&ev(json!({"kind": "user", "id": "bob"}), &["mb"]));
+        assert!(other.sessions["s2"].inbox.is_empty());
+        let mut st = State {
+            me: ("bob".into(), "mb".into()),
+            ..Default::default()
+        };
+        st.sess("s2");
+        st.sess("s3");
+        st.apply(&ev(json!({"kind": "session", "id": "s3"}), &["mb"]));
+        assert!(st.sessions["s2"].inbox.is_empty());
+        assert_eq!(st.sessions["s3"].inbox.len(), 1);
     }
 }

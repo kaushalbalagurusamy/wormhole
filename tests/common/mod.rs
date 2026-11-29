@@ -90,6 +90,7 @@ pub async fn start_hub_with(dir: &Path, opts: &Opts) -> HubHandle {
         log_max_entries: opts.log_max_entries,
         log_max_age_secs: opts.log_max_age_secs,
         target_file: opts.target_file.clone(),
+        private_log_row: true,
     })
     .await
     .unwrap()

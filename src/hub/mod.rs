@@ -19,7 +19,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use store::{AckError, Acquired, Delegation, Holder, LeaseError, Store};
+use store::{AckError, Acquired, Delegation, Holder, LeaseError, PrivateRow, Store};
 use tokio::sync::{broadcast, mpsc};
 
 #[derive(Clone, Debug)]
@@ -42,6 +42,8 @@ pub struct HubConfig {
     pub log_max_age_secs: u64,
     /// File whose content is the commit daemons are told to run (see ADR 0003).
     pub target_file: Option<PathBuf>,
+    /// Write a metadata row (no ciphertext) to the team log for each private send.
+    pub private_log_row: bool,
 }
 
 pub const DEFAULT_LOG_MAX_ENTRIES: usize = 10_000;
@@ -53,6 +55,9 @@ const PRESENCE_TIMEOUT_MS: u64 = 120_000;
 const TRANSFER_TTL_MS: u64 = 600_000;
 const MAX_SNAPSHOT_DELEGATIONS: usize = 50;
 const REPLAY_BATCH: usize = 500;
+/// Longest a private item lives at the hub.
+const PRIVATE_MAX_TTL_MS: u64 = 7 * 86_400_000;
+const PRIVATE_TARGETS: &str = "private messages go to session:<id> or user:<login> only";
 const ACTIVITY_KINDS: &[&str] = &["edit", "command", "commit", "push", "pr"];
 
 struct Sess {
@@ -84,6 +89,7 @@ pub(crate) struct Hub {
     target_tx: broadcast::Sender<Option<String>>,
     /// What each daemon last reported, by `user@machine`.
     daemons: Mutex<HashMap<String, DaemonInfo>>,
+    private_log_row: bool,
 }
 
 /// Most daemons whose status the hub keeps; the least recently heard from is dropped first.
@@ -250,6 +256,7 @@ pub async fn start(cfg: HubConfig) -> Result<HubHandle, String> {
     hub.log_max_entries = cfg.log_max_entries;
     hub.log_max_age_secs = cfg.log_max_age_secs;
     hub.target_file = cfg.target_file.clone();
+    hub.private_log_row = cfg.private_log_row;
     hub.refresh_target();
     hub.ident = Identifier::with_allowlist(cfg.identity.clone(), cfg.allow_users.clone());
     hub.tls = tls.clone();
@@ -419,6 +426,7 @@ async fn connection(hub: Arc<Hub>, peer: Peer, sock: WebSocket) {
                 CAP_DELEGATION.to_string(),
                 CAP_TEAM_LOG.to_string(),
                 CAP_UPDATE.to_string(),
+                CAP_PRIVATE.to_string(),
             ],
             target: if target_rx.is_some() {
                 hub.target.lock().unwrap().clone()
@@ -631,6 +639,7 @@ impl Hub {
             target_file: None,
             target_tx: broadcast::channel(16).0,
             daemons: Mutex::new(HashMap::new()),
+            private_log_row: true,
         }
     }
 
@@ -696,6 +705,7 @@ impl Hub {
     fn sweep_once(&self, t: u64) {
         self.refresh_target();
         let _ = self.store.lock().unwrap().expire_delegations(t);
+        let _ = self.store.lock().unwrap().private_expire(t);
         if self.log_max_age_secs > 0 {
             let _ = self
                 .store
@@ -772,6 +782,14 @@ impl Hub {
                     e.data["to_user"].as_str().unwrap_or(""),
                     e.data["to_machine"].as_str().unwrap_or(""),
                 );
+        }
+        // A private item's metadata goes to the sender's machine and the sealed-for machines.
+        if e.kind == "msg.private" {
+            let to_me = e.data["to_user"].as_str() == Some(peer.user.as_str())
+                && e.data["to_machines"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|m| m.as_str() == Some(peer.machine.as_str())));
+            return to_me || (peer.user == e.user && peer.machine == e.machine);
         }
         if e.kind != "msg" {
             return true;
@@ -1322,7 +1340,7 @@ impl Hub {
                     return Err("not in a repository".into());
                 }
                 if let Some(k) = &query.kind {
-                    if !["msg", "request", "ack", "result"].contains(&k.as_str()) {
+                    if !["msg", "request", "ack", "result", "private"].contains(&k.as_str()) {
                         return Err("invalid kind".into());
                     }
                 }
@@ -1388,7 +1406,176 @@ impl Hub {
                 snap.leases.truncate(MAX_SNAPSHOT_LEASES);
                 Ok(serde_json::to_value(snap).unwrap_or(Value::Null))
             }
+            Request::KeyPublish { public } => {
+                if !crate::private::is_hex_len(&public, 64) {
+                    return Err("invalid public key".into());
+                }
+                db(self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .key_put(&peer.user, &peer.machine, &public, t))?;
+                Ok(json!({}))
+            }
+            Request::Keys { to } => self.keys(&to),
+            Request::SendPrivate {
+                session,
+                to,
+                id,
+                expires,
+                burn,
+                items,
+            } => self.send_private(peer, t, session, to, id, expires, burn, items),
+            Request::PrivateFetch { session, seq } => {
+                self.own(peer, &session)?;
+                let row =
+                    db(self
+                        .store
+                        .lock()
+                        .unwrap()
+                        .private_get(seq, &peer.user, &peer.machine, t))?
+                    .ok_or_else(|| format!("item {seq} expired or was already read"))?;
+                Ok(serde_json::to_value(row).unwrap_or(Value::Null))
+            }
+            Request::PrivateAck { session, seq } => {
+                self.own(peer, &session)?;
+                db(self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .private_ack(seq, &peer.user, &peer.machine))?;
+                Ok(json!({}))
+            }
         }
+    }
+
+    /// The recipient user of a private target and, for a session, its bound machine.
+    fn private_recipient(&self, to: &Target) -> Result<(String, Option<String>), String> {
+        match to {
+            Target::Session(s) => {
+                let (u, m) =
+                    db(self.store.lock().unwrap().session_owner(s))?.ok_or("no such session")?;
+                Ok((u, Some(m)))
+            }
+            Target::User(u) => {
+                field("user", u)?;
+                Ok((u.clone(), None))
+            }
+            Target::Broadcast => Err(PRIVATE_TARGETS.into()),
+        }
+    }
+
+    /// The published keys `to` resolves to and the machines it skips for having none.
+    fn keys(&self, to: &Target) -> Result<Value, String> {
+        let (user, machine) = self.private_recipient(to)?;
+        let st = self.store.lock().unwrap();
+        let mut keys = db(st.keys_of_user(&user))?;
+        let machines = match machine {
+            Some(m) => {
+                keys.retain(|(km, _)| *km == m);
+                vec![m]
+            }
+            None => db(st.machines_of_user(&user))?,
+        };
+        let skipped: Vec<&String> = machines
+            .iter()
+            .filter(|m| !keys.iter().any(|(km, _)| km == *m))
+            .collect();
+        let keys: Vec<Value> = keys
+            .iter()
+            .map(|(m, p)| json!({"user": user, "machine": m, "public": p}))
+            .collect();
+        Ok(json!({"keys": keys, "skipped": skipped}))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_private(
+        &self,
+        peer: &Peer,
+        t: u64,
+        session: String,
+        to: Target,
+        id: String,
+        expires: u64,
+        burn: bool,
+        items: Vec<PrivateItem>,
+    ) -> Result<Value, String> {
+        self.own(peer, &session)?;
+        if to == Target::Broadcast {
+            return Err(PRIVATE_TARGETS.into());
+        }
+        if !crate::private::is_hex_len(&id, 32) {
+            return Err("invalid id".into());
+        }
+        if expires <= t || expires > t + PRIVATE_MAX_TTL_MS + 5 * 60_000 {
+            return Err("expiry must be within 7 days".into());
+        }
+        if items.is_empty() || items.len() > 16 {
+            return Err("a private send needs 1 to 16 machines".into());
+        }
+        let mut machines: Vec<String> = items.iter().map(|i| i.machine.clone()).collect();
+        machines.sort();
+        machines.dedup();
+        if machines.len() != items.len() {
+            return Err("a private send needs 1 to 16 machines".into());
+        }
+        for i in &items {
+            if i.ct.len() > MAX_PRIVATE_CT {
+                return Err("private ciphertext too large".into());
+            }
+            if i.ct.is_empty() || !crate::private::is_hex(&i.ct) {
+                return Err("invalid ciphertext".into());
+            }
+        }
+        let (to_user, bound) = self.private_recipient(&to)?;
+        let keyed: Vec<String> = db(self.store.lock().unwrap().keys_of_user(&to_user))?
+            .into_iter()
+            .map(|(m, _)| m)
+            .collect();
+        let sealed_ok = match &bound {
+            Some(m) => items.len() == 1 && items[0].machine == *m && keyed.contains(m),
+            None => items.iter().all(|i| keyed.contains(&i.machine)),
+        };
+        if !sealed_ok {
+            return Err("items must be sealed for the recipient's machines".into());
+        }
+        let from_public = db(self.store.lock().unwrap().key_of(&peer.user, &peer.machine))?
+            .ok_or("publish a key first")?;
+        let to_s = match &to {
+            Target::Session(s) => format!("session:{s}"),
+            _ => format!("user:{to_user}"),
+        };
+        let bytes: usize = items.iter().map(|i| i.ct.len()).sum();
+        let to_machines: Vec<&String> = items.iter().map(|i| &i.machine).collect();
+        let data = json!({"id": id, "to": to, "to_user": to_user, "to_machines": to_machines,
+            "bytes": bytes, "expires": expires, "burn": burn});
+        let rows: Vec<PrivateRow> = items
+            .into_iter()
+            .map(|i| PrivateRow {
+                id: id.clone(),
+                from_session: session.clone(),
+                from_user: peer.user.clone(),
+                from_machine: peer.machine.clone(),
+                from_public: from_public.clone(),
+                to_target: to_s.clone(),
+                to_user: to_user.clone(),
+                to_machine: i.machine,
+                expires,
+                burn,
+                ct: i.ct,
+                ..Default::default()
+            })
+            .collect();
+        let e = {
+            let mut st = self.store.lock().unwrap();
+            let e = db(st.send_private(t, &peer.user, &peer.machine, &session, data, &rows))?;
+            let _ = self.tx.send(e.clone());
+            e
+        };
+        if self.private_log_row {
+            self.log_event(&e, peer, "private", to_s, to_user, "", "");
+        }
+        Ok(json!({"seq": e.seq}))
     }
 
     pub(crate) fn snapshot(&self) -> Result<Snapshot, String> {
@@ -1403,11 +1590,13 @@ impl Hub {
         let leases = db(self.store.lock().unwrap().leases(now()))?;
         let mut daemons: Vec<DaemonInfo> = self.daemons.lock().unwrap().values().cloned().collect();
         daemons.sort_by(|a, b| (&a.user, &a.machine).cmp(&(&b.user, &b.machine)));
+        let private_machines = db(self.store.lock().unwrap().key_machines())?;
         Ok(Snapshot {
             sessions,
             leases,
             delegations: vec![],
             daemons,
+            private_machines,
         })
     }
 
@@ -1727,6 +1916,7 @@ mod tests {
             log_max_entries: DEFAULT_LOG_MAX_ENTRIES,
             log_max_age_secs: DEFAULT_LOG_MAX_AGE_SECS,
             target_file: None,
+            private_log_row: true,
         })
         .await
         .unwrap();
@@ -1794,5 +1984,156 @@ mod tests {
         assert_eq!(seqs, want);
         hh.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn send_private(
+        h: &Hub,
+        from: &Peer,
+        to: Target,
+        items: &[(&str, &str)],
+    ) -> Result<Value, String> {
+        h.handle(
+            from,
+            Request::SendPrivate {
+                session: "s1".into(),
+                to,
+                id: "0".repeat(32),
+                expires: now() + 60_000,
+                burn: true,
+                items: items
+                    .iter()
+                    .map(|(m, ct)| PrivateItem {
+                        machine: m.to_string(),
+                        ct: ct.to_string(),
+                    })
+                    .collect(),
+            },
+        )
+    }
+
+    #[test]
+    fn private_sends_are_checked_stored_and_shown_only_to_the_machines_involved() {
+        let h = hub();
+        let (a, b, b2, c) = (
+            p("alice", "ma"),
+            p("bob", "mb"),
+            p("bob", "mb2"),
+            p("carol", "mc"),
+        );
+        h.handle(&a, hello("s1")).unwrap();
+        h.handle(&b, hello("s2")).unwrap();
+        h.handle(&b2, hello("s3")).unwrap();
+        let publish = |peer: &Peer, k: &str| {
+            h.handle(
+                peer,
+                Request::KeyPublish {
+                    public: k.repeat(64),
+                },
+            )
+        };
+        assert!(publish(&b, "X").is_err());
+        publish(&b, "b").unwrap();
+        let keys = h
+            .handle(
+                &a,
+                Request::Keys {
+                    to: Target::User("bob".into()),
+                },
+            )
+            .unwrap();
+        assert_eq!(keys["keys"][0]["machine"], "mb");
+        assert_eq!(keys["skipped"], json!(["mb2"]));
+        let keys = h
+            .handle(
+                &a,
+                Request::Keys {
+                    to: Target::Session("s3".into()),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            (keys["keys"].as_array().unwrap().len(), &keys["skipped"]),
+            (0, &json!(["mb2"]))
+        );
+        assert!(h
+            .handle(
+                &a,
+                Request::Keys {
+                    to: Target::Broadcast
+                }
+            )
+            .is_err());
+        let to = Target::User("bob".into());
+        let err = |r: Result<Value, String>| r.unwrap_err();
+        assert!(
+            err(send_private(&h, &a, Target::Broadcast, &[("mb", "ab")]))
+                .starts_with("private messages go to")
+        );
+        assert_eq!(
+            err(send_private(&h, &a, to.clone(), &[])),
+            "a private send needs 1 to 16 machines"
+        );
+        assert_eq!(
+            err(send_private(&h, &a, to.clone(), &[("mb2", "ab")])),
+            "items must be sealed for the recipient's machines"
+        );
+        let big = "a".repeat(MAX_PRIVATE_CT + 1);
+        assert_eq!(
+            err(send_private(&h, &a, to.clone(), &[("mb", &big)])),
+            "private ciphertext too large"
+        );
+        assert_eq!(
+            err(send_private(&h, &a, to.clone(), &[("mb", "ab")])),
+            "publish a key first"
+        );
+        publish(&a, "a").unwrap();
+        let seq = send_private(&h, &a, to, &[("mb", "abcd")]).unwrap()["seq"]
+            .as_u64()
+            .unwrap();
+        let e = last_event(&h);
+        assert_eq!((e.seq, e.kind.as_str()), (seq, "msg.private"));
+        assert!(!e.data.to_string().contains("abcd"), "{}", e.data);
+        assert!(h.visible(&e, &a) && h.visible(&e, &b));
+        assert!(!h.visible(&e, &b2) && !h.visible(&e, &c));
+        let shown = page::redact(&e).to_string();
+        assert!(!shown.contains("to_machines"), "{shown}");
+        // Only the sealed-for machine fetches; a burn ack deletes it.
+        let fetch = |peer: &Peer, s: &str| {
+            h.handle(
+                peer,
+                Request::PrivateFetch {
+                    session: s.into(),
+                    seq,
+                },
+            )
+        };
+        assert_eq!(
+            err(fetch(&b2, "s3")),
+            format!("item {seq} expired or was already read")
+        );
+        assert_eq!(fetch(&b, "s2").unwrap()["ct"], "abcd");
+        h.handle(
+            &b2,
+            Request::PrivateAck {
+                session: "s3".into(),
+                seq,
+            },
+        )
+        .unwrap();
+        assert!(fetch(&b, "s2").is_ok());
+        h.handle(
+            &b,
+            Request::PrivateAck {
+                session: "s2".into(),
+                seq,
+            },
+        )
+        .unwrap();
+        assert!(fetch(&b, "s2").is_err());
+        assert!(h
+            .snapshot()
+            .unwrap()
+            .private_machines
+            .contains(&"bob@mb".to_string()));
     }
 }

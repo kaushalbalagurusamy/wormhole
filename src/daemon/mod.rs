@@ -4,6 +4,7 @@
 mod deleg;
 mod hooks;
 mod log;
+mod private_ops;
 mod shrink;
 pub use hooks::{STALE_DAEMON, STALE_HUB};
 mod sock;
@@ -22,6 +23,32 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest, Message};
+
+pub use crate::private::FirstKey;
+
+/// Private lane settings (ADR 0006, owner decisions D7).
+#[derive(Clone, Debug)]
+pub struct PrivateConfig {
+    /// What to do with a key not pinned yet.
+    pub first_key: FirstKey,
+    /// Expiry of a sent item when the sender gives none.
+    pub ttl: Duration,
+    /// Delete an item at the hub once this machine has read it (the sender may override).
+    pub burn: bool,
+    /// Write a read item to a 0600 file and return its path instead of the text.
+    pub file_out: bool,
+}
+
+impl Default for PrivateConfig {
+    fn default() -> Self {
+        PrivateConfig {
+            first_key: FirstKey::Tofu,
+            ttl: Duration::from_secs(86_400),
+            burn: true,
+            file_out: true,
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct DaemonConfig {
@@ -49,6 +76,7 @@ pub struct DaemonConfig {
     /// Follow the hub's target build and replace this daemon's binary (see `crate::update`).
     /// Without it the daemon only reports `disabled`.
     pub auto_update: Option<crate::update::UpdateConfig>,
+    pub private: PrivateConfig,
 }
 
 impl DaemonConfig {
@@ -65,6 +93,7 @@ impl DaemonConfig {
             extra_roots: Vec::new(),
             delegation_policy: None,
             auto_update: None,
+            private: PrivateConfig::default(),
         }
     }
 }
@@ -118,6 +147,10 @@ pub(crate) struct Link {
     pub update: AtomicBool,
     /// The user the hub named in its `Welcome`, to tell which log entries are for this machine.
     pub user: Mutex<String>,
+    /// Likewise for the private-lane capability.
+    pub private: AtomicBool,
+    /// The machine the hub named in its `Welcome`.
+    pub machine: Mutex<String>,
 }
 
 pub(crate) struct Daemon {
@@ -133,6 +166,11 @@ pub(crate) struct Daemon {
     pub upd: Mutex<updater::UpdState>,
     /// Verified TLS client config for a wss:// hub.
     tls_client: Option<Arc<rustls::ClientConfig>>,
+    /// This machine's private-lane key and the directory of its key, pin and file-out files.
+    pub private_key: crypto_box::SecretKey,
+    pub private_dir: PathBuf,
+    /// Serialises read-modify-write of the pin file.
+    pub pins: Mutex<()>,
 }
 
 impl Daemon {
@@ -227,7 +265,7 @@ pub fn read_hook_token(socket_path: &std::path::Path) -> Result<Option<String>, 
 fn request_session(r: &Request) -> Option<String> {
     use Request::*;
     match r {
-        Hello { .. } | Snapshot | DaemonStatus { .. } => None,
+        Hello { .. } | Snapshot | DaemonStatus { .. } | KeyPublish { .. } | Keys { .. } => None,
         Heartbeat { session }
         | Bye { session }
         | Activity { session, .. }
@@ -242,7 +280,10 @@ fn request_session(r: &Request) -> Option<String> {
         | Log { session, .. }
         | Delegate { session, .. }
         | DelegateAck { session, .. }
-        | DelegateResult { session, .. } => Some(session.clone()),
+        | DelegateResult { session, .. }
+        | SendPrivate { session, .. }
+        | PrivateFetch { session, .. }
+        | PrivateAck { session, .. } => Some(session.clone()),
     }
 }
 
@@ -275,11 +316,15 @@ pub async fn start(cfg: DaemonConfig) -> Result<DaemonHandle, String> {
         crate::delegation::Policy::load(p).map_err(|e| format!("delegation policy: {e}"))?;
     }
     let unix = sock::bind(&cfg.socket_path)?;
-    let hook_token = sock::hook_token(
-        cfg.socket_path
-            .parent()
-            .ok_or("socket path has no directory")?,
-    )?;
+    let dir = cfg
+        .socket_path
+        .parent()
+        .ok_or("socket path has no directory")?;
+    let hook_token = sock::hook_token(dir)?;
+    let private_key = crate::private::load_or_create_key(dir)?;
+    let private_dir = dir.to_path_buf();
+    sock::private_dir(&private_dir.join(crate::private::FILE_OUT_DIR))?;
+    crate::private::sweep_file_outs(&private_dir.join(crate::private::FILE_OUT_DIR), None);
     let d = Arc::new(Daemon {
         cfg: cfg.clone(),
         st: Mutex::new(State::default()),
@@ -290,6 +335,9 @@ pub async fn start(cfg: DaemonConfig) -> Result<DaemonHandle, String> {
         idle: Mutex::new(updater::Idle::default()),
         upd: Mutex::new(updater::UpdState::default()),
         tls_client,
+        private_key,
+        private_dir,
+        pins: Mutex::new(()),
     });
     let http = tokio::net::TcpListener::bind(cfg.http_listen)
         .await
@@ -302,6 +350,7 @@ pub async fn start(cfg: DaemonConfig) -> Result<DaemonHandle, String> {
         tokio::spawn(sock::serve(d.clone(), unix)),
         tokio::spawn(hooks::serve_http(d.clone(), http)),
         tokio::spawn(updater::run(d.clone())),
+        tokio::spawn(private_ops::sweep_file_outs(d.clone())),
     ];
     if cfg.delegation_policy.is_some() {
         tasks.push(tokio::spawn(deleg::sweep(d.clone())));
@@ -369,7 +418,11 @@ async fn connect(d: &Daemon) -> Result<Ws, String> {
 async fn run_connection(d: &Arc<Daemon>, ws: Ws) -> bool {
     let (mut sink, mut stream) = ws.split();
     let from = d.st.lock().unwrap().last_seq;
-    let mut caps = vec![CAP_TEAM_LOG.to_string(), CAP_UPDATE.to_string()];
+    let mut caps = vec![
+        CAP_TEAM_LOG.to_string(),
+        CAP_UPDATE.to_string(),
+        CAP_PRIVATE.to_string(),
+    ];
     if d.cfg.delegation_policy.is_some() {
         caps.push(CAP_DELEGATION.to_string());
     }
@@ -381,11 +434,28 @@ async fn run_connection(d: &Arc<Daemon>, ws: Ws) -> bool {
         Ok(Some(Ok(Message::Text(t)))) => match serde_json::from_str::<Down>(&t) {
             Ok(Down::Welcome {
                 user,
+                machine,
                 head,
                 caps,
                 target,
-                ..
             }) => {
+                let private = caps.iter().any(|c| c == CAP_PRIVATE);
+                d.link.private.store(private, Ordering::SeqCst);
+                *d.link.machine.lock().unwrap() = machine.clone();
+                d.st.lock().unwrap().me = (user.clone(), machine);
+                // First request on the connection, so the key is in place before anything
+                // that waits on `connects()`; the answer (to id u64::MAX) is ignored.
+                if private {
+                    let public = crate::private::public_hex(&d.private_key);
+                    let up = Up::Req {
+                        id: u64::MAX,
+                        req: Request::KeyPublish { public },
+                    };
+                    let s = serde_json::to_string(&up).unwrap_or_default();
+                    if sink.send(Message::text(s)).await.is_err() {
+                        return false;
+                    }
+                }
                 d.link
                     .update
                     .store(caps.iter().any(|c| c == CAP_UPDATE), Ordering::SeqCst);
@@ -475,6 +545,7 @@ async fn run_connection(d: &Arc<Daemon>, ws: Ws) -> bool {
     d.link.delegation.store(false, Ordering::SeqCst);
     d.link.team_log.store(false, Ordering::SeqCst);
     d.link.update.store(false, Ordering::SeqCst);
+    d.link.private.store(false, Ordering::SeqCst);
     *d.link.out.lock().unwrap() = None;
     d.link.pending.lock().unwrap().clear();
     true

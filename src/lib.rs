@@ -9,6 +9,7 @@ pub mod hub;
 pub mod install;
 pub mod local;
 pub mod mcp;
+pub mod private;
 pub mod proto;
 pub mod repo;
 pub mod text;

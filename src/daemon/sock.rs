@@ -218,6 +218,10 @@ async fn op(d: &Daemon, req: &Value, tx: &mpsc::UnboundedSender<Value>) -> Resul
             let text = tool(d, session, req["name"].as_str().unwrap_or(""), &req["args"]).await?;
             Ok(json!({"text": text}))
         }
+        "keys" => super::private_ops::keys(d),
+        "keys_accept" => {
+            super::private_ops::keys_accept(d, req["who"].as_str().ok_or("missing who")?).await
+        }
         _ => Err("unknown op".into()),
     }
 }
@@ -229,7 +233,7 @@ fn session_arg(req: &Value) -> Result<&str, String> {
         .ok_or_else(|| "missing session".to_string())
 }
 
-fn hub_err(e: HubError) -> String {
+pub(super) fn hub_err(e: HubError) -> String {
     match e {
         HubError::Unavailable => "the wormhole hub is unreachable; try again later".into(),
         HubError::Rejected(e) => e,
@@ -536,6 +540,8 @@ async fn tool(d: &Daemon, session: &str, name: &str, args: &Value) -> Result<Str
             d.hello(session, deadline).await.map_err(hub_err)?;
             Ok("task set".into())
         }
+        "send_private" => super::private_ops::send(d, session, args, deadline).await,
+        "read_private" => super::private_ops::read(d, session, args, deadline).await,
         _ => Err(format!("unknown tool {name}")),
     }
 }

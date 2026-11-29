@@ -540,6 +540,7 @@ async fn hub_rejects_unidentified_and_browser_connections() {
         log_max_entries: wormhole::hub::DEFAULT_LOG_MAX_ENTRIES,
         log_max_age_secs: wormhole::hub::DEFAULT_LOG_MAX_AGE_SECS,
         target_file: None,
+        private_log_row: true,
     })
     .await;
     assert!(r.is_err());
@@ -1019,6 +1020,7 @@ async fn daemons_follow_a_hub_whose_log_was_reset() {
         log_max_entries: wormhole::hub::DEFAULT_LOG_MAX_ENTRIES,
         log_max_age_secs: wormhole::hub::DEFAULT_LOG_MAX_AGE_SECS,
         target_file: None,
+        private_log_row: true,
     })
     .await
     .unwrap();

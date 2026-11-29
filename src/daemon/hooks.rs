@@ -144,6 +144,7 @@ fn join(parts: &[&str]) -> String {
 /// Handle one hook input. Always returns a valid hook output. Tool calls in flight and the
 /// time of the last hook are noted for the updater, which swaps the binary only when idle.
 pub(crate) async fn handle(d: &Daemon, input: Value) -> Value {
+    let input = super::private_ops::scrub_hook(input);
     let note = input["session_id"]
         .as_str()
         .filter(|s| !s.is_empty() && s.len() <= MAX_FIELD)
@@ -640,16 +641,23 @@ pub(crate) async fn who_text(
         .collect();
     let (same, elsewhere): (Vec<&SessionInfo>, Vec<&SessionInfo>) =
         others.iter().partition(|s| here(&s.repo));
+    let private: std::collections::HashSet<String> =
+        snap.private_machines.iter().cloned().collect();
     let same: Vec<String> = same
         .iter()
         .map(|s| {
+            let mark = if private.contains(&format!("{}@{}", s.user, s.machine)) {
+                " (private)"
+            } else {
+                ""
+            };
             let task: String = if s.task.is_empty() {
                 "not set".into()
             } else {
                 text::plain(&s.task, 80)
             };
             format!(
-                "- session {} ({}@{}), branch {}, task: {}; last seen {}\n",
+                "- session {} ({}@{}{mark}), branch {}, task: {}; last seen {}\n",
                 one(&s.session),
                 one(&s.user),
                 one(&s.machine),

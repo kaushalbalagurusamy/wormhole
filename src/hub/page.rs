@@ -46,6 +46,10 @@ pub(super) fn redact(e: &Event) -> Value {
             o.retain(|_, x| !x.is_null());
         }
     }
+    if e.kind == "msg.private" {
+        v["data"] =
+            json!({"to": e.data["to"], "bytes": e.data["bytes"], "expires": e.data["expires"]});
+    }
     if e.kind == "msg" {
         v["data"] = json!({
             "to": e.data["to"],
@@ -211,6 +215,7 @@ function describe(e) {
   switch (e.kind) {
     case "activity": return d.kind + " " + (d.paths || []).join(", ") + (d.summary ? " (" + d.summary + ")" : "");
     case "msg": return "message to " + (d.to && d.to.kind) + (d.to && d.to.id ? " " + d.to.id : "") + " (" + d.bytes + " bytes)";
+    case "msg.private": return "private item to " + (d.to && d.to.kind) + (d.to && d.to.id ? " " + d.to.id : "") + " (" + d.bytes + " bytes, expires " + t(d.expires) + ")";
     case "hello": return "joined " + d.repo + " on " + d.branch + (d.task ? ": " + d.task : "");
     case "daemon.downgrade": return "DOWNGRADE " + (d.commit || "").slice(0, 12) + " -> " + (d.target || "").slice(0, 12) + ": " + d.status;
     case "bye": return "left (" + d.reason + ")";

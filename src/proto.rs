@@ -26,6 +26,11 @@ pub const CAP_DELEGATION: &str = "delegation";
 pub const CAP_TEAM_LOG: &str = "team-log";
 /// The hub announces a target build and accepts `DaemonStatus`; a daemon that follows targets.
 pub const CAP_UPDATE: &str = "update";
+/// The hub keeps public keys and relays sealed private items (ADR 0006). A daemon sends the
+/// private requests only on a connection whose `Welcome` listed it.
+pub const CAP_PRIVATE: &str = "private";
+/// Longest private ciphertext item, in hex characters.
+pub const MAX_PRIVATE_CT: usize = 2 * (MAX_BODY + 1024);
 
 /// Header a daemon uses to claim an identity when the hub runs with static identity.
 pub const STATIC_ID_HEADER: &str = "x-wormhole-static-identity";
@@ -173,6 +178,38 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         downgrade: bool,
     },
+    /// This machine's private-lane public key, 64 lowercase hex characters.
+    KeyPublish {
+        public: String,
+    },
+    /// The published keys `to` resolves to.
+    Keys {
+        to: Target,
+    },
+    /// One sealed copy of a private message per recipient machine.
+    SendPrivate {
+        session: String,
+        to: Target,
+        id: String,
+        expires: u64,
+        burn: bool,
+        items: Vec<PrivateItem>,
+    },
+    PrivateFetch {
+        session: String,
+        seq: u64,
+    },
+    PrivateAck {
+        session: String,
+        seq: u64,
+    },
+}
+
+/// A private message sealed for one machine: hex of nonce and box.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct PrivateItem {
+    pub machine: String,
+    pub ct: String,
 }
 
 /// Frames the hub sends.
@@ -259,6 +296,9 @@ pub struct Snapshot {
     pub delegations: Vec<DelegationInfo>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub daemons: Vec<DaemonInfo>,
+    /// `user@machine` of every machine with a published private-lane key.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub private_machines: Vec<String>,
 }
 
 /// What the hub knows of one machine's daemon: the commit it runs, the target it was told
