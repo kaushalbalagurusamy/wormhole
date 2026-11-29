@@ -160,10 +160,24 @@ fn git(dir: &Path, args: &[&str]) {
 }
 
 /// B's checkout as a real git repository with a submodule at `vendor/sub`, whose git dir is
-/// `.git/modules/sub`; `.gitmodules` is staged only when `staged`.
-async fn with_submodule(staged: bool) -> (Net, std::path::PathBuf) {
-    let n = net(Opts::default()).await;
+/// `.git/modules/sub`. `.gitmodules` is left untracked (0), staged (1) or committed (2).
+/// `vendor/**` is protected and A holds `vendor/sub/src/held.rs`.
+async fn with_submodule(tracked: u8) -> (Net, std::path::PathBuf) {
+    let n = net(Opts {
+        protected: vec!["vendor/**".into()],
+        ..Opts::default()
+    })
+    .await;
+    hook(&n.a, session_start(SA, &n.repo_a)).await;
     hook(&n.b, session_start(SB, &n.repo_b)).await;
+    tool(
+        &n.a,
+        SA,
+        "lease",
+        json!({"scope": "vendor/sub/src/held.rs"}),
+    )
+    .await
+    .unwrap();
     git(&n.repo_b, &["init", "-q"]);
     let sub = n.repo_b.join("vendor/sub");
     let module = n.repo_b.join(".git/modules/sub");
@@ -180,13 +194,28 @@ async fn with_submodule(staged: bool) -> (Net, std::path::PathBuf) {
     );
     create_dir_all(sub.join("src")).unwrap();
     write(sub.join("src/lib.rs"), "x").unwrap();
+    write(sub.join("src/held.rs"), "x").unwrap();
     write(
         n.repo_b.join(".gitmodules"),
         "[submodule \"sub\"]\n\tpath = vendor/sub\n\turl = git@example.com:team/sub.git\n",
     )
     .unwrap();
-    if staged {
+    if tracked >= 1 {
         git(&n.repo_b, &["add", ".gitmodules"]);
+    }
+    if tracked >= 2 {
+        git(
+            &n.repo_b,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "commit",
+                "-qm",
+                "m",
+            ],
+        );
     }
     (n, sub)
 }
@@ -206,21 +235,19 @@ async fn b_lease_repos(n: &Net) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Whatever `.gitmodules` says, a cwd in a nested repository under the session root keeps
+/// the session there: edits are checked, and protected, under the session-root spelling.
 #[tokio::test]
-async fn hook_cwd_in_a_registered_submodule_moves_the_session() {
-    let (n, sub) = with_submodule(true).await;
-    hook(&n.b, pre_edit(SB, &sub, "src/lib.rs")).await;
-    let ls = b_lease_repos(&n).await;
-    assert_eq!(
-        ls,
-        [("example.com/team/sub".to_string(), "src/lib.rs".to_string())]
-    );
-}
-
-#[tokio::test]
-async fn untracked_gitmodules_does_not_move_the_session() {
-    let (n, sub) = with_submodule(false).await;
-    hook(&n.b, pre_edit(SB, &sub, "src/lib.rs")).await;
-    let ls = b_lease_repos(&n).await;
-    assert_eq!(ls, [(proj_id(), "vendor/sub/src/lib.rs".to_string())]);
+async fn nested_repository_never_moves_the_session() {
+    for tracked in 0..=2 {
+        let (n, sub) = with_submodule(tracked).await;
+        expect_deny(&n, &sub, "src/held.rs").await;
+        hook(&n.b, pre_edit(SB, &sub, "src/lib.rs")).await;
+        let ls = b_lease_repos(&n).await;
+        assert_eq!(
+            ls,
+            [(proj_id(), "vendor/sub/src/lib.rs".to_string())],
+            "tracked {tracked}"
+        );
+    }
 }
