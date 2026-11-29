@@ -435,11 +435,11 @@ async fn run_connection(d: &Arc<Daemon>, ws: Ws) -> bool {
     d.link.generation.fetch_add(1, Ordering::SeqCst);
     d.link.connected.store(true, Ordering::SeqCst);
 
-    // Re-register every known session on the new connection.
+    // Re-register live sessions on the new connection; others re-hello on their next call.
     let rehello = {
         let d = d.clone();
         tokio::spawn(async move {
-            let ids: Vec<String> = d.st.lock().unwrap().sessions.keys().cloned().collect();
+            let ids = d.st.lock().unwrap().live_ids();
             for id in ids {
                 let _ = d.hello(&id, Instant::now() + Duration::from_secs(5)).await;
             }
@@ -514,21 +514,18 @@ async fn run_connection(d: &Arc<Daemon>, ws: Ws) -> bool {
     true
 }
 
+/// A session with no channel and no sign of life for this long is forgotten.
+const STALE_SESSION: Duration = Duration::from_secs(4 * 3600);
+
 /// Keep presence alive for sessions that were active recently or have a channel attached.
 async fn heartbeat(d: Arc<Daemon>) {
     let mut tick = tokio::time::interval(Duration::from_secs(30));
     loop {
         tick.tick().await;
-        let ids: Vec<String> = {
+        let ids = {
             let mut st = d.st.lock().unwrap();
-            st.sessions
-                .iter_mut()
-                .filter_map(|(id, s)| {
-                    s.subs.retain(|x| !x.is_closed());
-                    (s.last_active.elapsed() < Duration::from_secs(1800) || !s.subs.is_empty())
-                        .then(|| id.clone())
-                })
-                .collect()
+            st.prune_stale(STALE_SESSION);
+            st.live_ids()
         };
         for id in ids {
             let _ = d

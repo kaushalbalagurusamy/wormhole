@@ -11,6 +11,11 @@ pub const MAX_CONTEXT: usize = 8000;
 /// Most characters of one relayed body.
 pub const MAX_BLOCK: usize = 2000;
 
+/// Most characters of one message notice's escaped header and body. With the tag, its
+/// attributes (at most about 650), the preamble and the inbox's dropped-notices line this
+/// stays well under `MAX_CONTEXT`, so `assemble` never has to cut a message block.
+pub const MAX_MESSAGE: usize = 6000;
+
 const TRUNCATED: &str = "…[truncated]";
 
 /// Unicode general category Cf (format) as of Unicode 15.1, plus other characters that
@@ -94,6 +99,19 @@ pub fn clean(s: &str, max: usize) -> String {
     out
 }
 
+/// The longest prefix of `s` whose `clean` output is at most `max` characters, so a cut
+/// never splits an escaped entity. `clean` maps each character on its own, hence the sum.
+pub fn fit(s: &str, max: usize) -> &str {
+    let mut len = 0;
+    for (i, c) in s.char_indices() {
+        len += clean(c.encode_utf8(&mut [0; 4]), 8).chars().count();
+        if len > max {
+            return &s[..i];
+        }
+    }
+    s
+}
+
 /// One line of plain text for storage: control and invisible characters removed, line
 /// breaks folded, at most `max` characters. Not escaped; escape when rendering.
 pub fn plain(s: &str, max: usize) -> String {
@@ -130,11 +148,16 @@ pub fn attr(s: &str) -> String {
 
 /// Wrap a relayed body in a tag naming where it came from.
 pub fn block(tag: &str, attrs: &[(&str, &str)], body: &str) -> String {
+    block_max(tag, attrs, body, MAX_BLOCK)
+}
+
+/// `block` with the body cut at `max` escaped characters.
+pub fn block_max(tag: &str, attrs: &[(&str, &str)], body: &str, max: usize) -> String {
     let mut s = format!("<{tag}");
     for (k, v) in attrs {
         s.push_str(&format!(" {k}=\"{}\"", attr(v)));
     }
-    s.push_str(&format!(">\n{}\n</{tag}>", clean(body, MAX_BLOCK)));
+    s.push_str(&format!(">\n{}\n</{tag}>", clean(body, max)));
     s
 }
 
@@ -183,6 +206,23 @@ mod tests {
         let s = clean(&"é".repeat(50), 10);
         assert!(s.chars().count() <= 10 + "…[truncated]".chars().count());
         assert!(s.ends_with("…[truncated]"));
+    }
+
+    #[test]
+    fn fit_cuts_on_escaped_length_without_splitting_an_entity() {
+        assert_eq!(fit("a<b", 4), "a");
+        assert_eq!(fit("a<b", 5), "a<");
+        assert_eq!(fit("a<b", 6), "a<b");
+        assert_eq!(fit("é&x", 100), "é&x");
+        let s = "<&>x".repeat(500);
+        for max in 0..60 {
+            let f = fit(&s, max);
+            let c = clean(f, usize::MAX / 8);
+            assert!(c.chars().count() <= max, "{max}");
+            // One more character would not fit.
+            let next = &s[..f.len() + s[f.len()..].chars().next().unwrap().len_utf8()];
+            assert!(clean(next, usize::MAX / 8).chars().count() > max, "{max}");
+        }
     }
 
     #[test]
