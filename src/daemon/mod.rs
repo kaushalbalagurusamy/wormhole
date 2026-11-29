@@ -357,7 +357,7 @@ async fn connect(d: &Daemon) -> Result<Ws, String> {
         .map(tokio_tungstenite::Connector::Rustls);
     let (ws, _) = tokio::time::timeout(
         Duration::from_secs(5),
-        tokio_tungstenite::connect_async_tls_with_config(req, Some(conf), false, connector),
+        tokio_tungstenite::connect_async_tls_with_config(req, Some(conf), true, connector),
     )
     .await
     .map_err(|_| "connect timed out".to_string())?
