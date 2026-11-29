@@ -141,6 +141,27 @@ fn tools() -> Value {
             &["request", "status", "summary"]
         ),
         tool(
+            "wormhole_send_private",
+            "Send a secret (a token, a password, anything sensitive) end-to-end encrypted to one session or to every machine of a user. Only the recipient machines can open it; the hub and the team log see only who, when and how big. Prefer body_file so the secret never appears in this conversation.",
+            json!({
+                "to": {"type": "string", "description": "session:<id> or user:<login> (role: and all are refused)"},
+                "body": {"type": "string", "description": "The text, at most 4096 bytes; give this or body_file"},
+                "body_file": {"type": "string", "description": "Path of a file holding the text; give this or body"},
+                "ttl_seconds": {"type": "integer", "description": "Expiry, at most 604800 (7 days); default 24 hours"},
+                "burn": {"type": "boolean", "description": "Delete each machine's copy once it is read (default true)"},
+            }),
+            &["to"]
+        ),
+        tool(
+            "wormhole_read_private",
+            "Open a private item named in a notice. By default the text is saved to a mode-600 file and only its path is returned; read the file only if you need the value.",
+            json!({
+                "id": {"type": "integer", "description": "The item number from the notice"},
+                "inline": {"type": "boolean", "description": "Return the text itself instead of a file path"},
+            }),
+            &["id"]
+        ),
+        tool(
             "wormhole_set_task",
             "Set the one-line task other sessions see for this session.",
             json!({
@@ -210,6 +231,8 @@ fn daemon_tool(name: &str) -> Option<&'static str> {
         "wormhole_delegate" => "delegate",
         "wormhole_result" => "result",
         "wormhole_set_task" => "set_task",
+        "wormhole_send_private" => "send_private",
+        "wormhole_read_private" => "read_private",
         _ => return None,
     })
 }
