@@ -65,39 +65,47 @@ fn git_dir(dotgit: &Path) -> Option<PathBuf> {
     })
 }
 
-/// The canonical git common dir of the checkout at `root`, and, for a linked worktree, whether
-/// the repository's own record (`<admin>/gitdir`) points back at this checkout.
-fn common_dir(root: &Path) -> Option<(PathBuf, bool)> {
-    let gitdir = git_dir(&root.join(".git"))?;
-    let common = std::fs::read_to_string(gitdir.join("commondir"))
-        .map(|c| gitdir.join(c.trim()))
-        .unwrap_or_else(|_| gitdir.clone());
-    // A main checkout's `.git` is the common dir itself; a linked one must be linked back.
-    let linked_back = root.join(".git").is_dir()
-        || std::fs::read_to_string(gitdir.join("gitdir")).is_ok_and(|g| {
-            let g = PathBuf::from(g.trim());
-            let g = if g.is_absolute() { g } else { gitdir.join(g) };
-            g.parent()
-                .and_then(|p| std::fs::canonicalize(p).ok())
-                .zip(std::fs::canonicalize(root).ok())
-                .is_some_and(|(a, b)| a == b)
-        });
-    Some((std::fs::canonicalize(common).ok()?, linked_back))
+/// The canonical common git dir of the session's own checkout at `root`: its `.git`
+/// directory, or for a linked worktree the dir its admin dir's `commondir` names.
+fn session_common_dir(root: &Path) -> Option<PathBuf> {
+    let dotgit = root.join(".git");
+    let gitdir = git_dir(&dotgit)?;
+    let common = if dotgit.is_dir() {
+        gitdir
+    } else {
+        std::fs::read_to_string(gitdir.join("commondir"))
+            .map(|c| gitdir.join(c.trim()))
+            .unwrap_or(gitdir)
+    };
+    std::fs::canonicalize(common).ok()
 }
 
 /// Is `wt` a linked worktree that the repository checked out at `root` registered itself?
-/// A `.git` planted in a subdirectory, even one copying the config or pointing at a real
-/// worktree's admin dir, is not.
+/// Fails closed: `wt/.git` must be a regular file naming an admin dir that is a direct child
+/// of the session's real `<common>/worktrees/`, whose `commondir` resolves to that same
+/// common dir and whose `gitdir` points back at `wt/.git`. A `.git` planted in the tree,
+/// a `.git` directory, or one naming an admin dir the agent made, is not.
 pub fn registered_worktree_of(wt: &Path, root: &Path) -> bool {
-    // Only the session's own root may have a `.git` directory; a linked worktree's is a
-    // regular file (not a symlink), so a planted `.git` directory is refused outright.
-    if !std::fs::symlink_metadata(wt.join(".git")).is_ok_and(|m| m.file_type().is_file()) {
+    let dotgit = wt.join(".git");
+    // Only the session's own root may have a `.git` directory.
+    if !std::fs::symlink_metadata(&dotgit).is_ok_and(|m| m.file_type().is_file()) {
         return false;
     }
-    match (common_dir(wt), common_dir(root)) {
-        (Some((a, linked)), Some((b, _))) => linked && a == b,
-        _ => false,
+    let canon = |p: PathBuf| std::fs::canonicalize(p).ok();
+    let (Some(common), Some(admin)) = (session_common_dir(root), git_dir(&dotgit).and_then(canon))
+    else {
+        return false;
+    };
+    if admin.parent() != Some(common.join("worktrees").as_path()) {
+        return false;
     }
+    let read = |name: &str| {
+        std::fs::read_to_string(admin.join(name))
+            .ok()
+            .map(|v| admin.join(v.trim()))
+            .and_then(canon)
+    };
+    read("commondir") == Some(common.clone()) && read("gitdir") == canon(dotgit)
 }
 
 /// `key` in `[section]` of a git config file, compared as git does: section and key names
