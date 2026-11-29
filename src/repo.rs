@@ -80,11 +80,12 @@ fn session_common_dir(root: &Path) -> Option<PathBuf> {
     std::fs::canonicalize(common).ok()
 }
 
-/// Is `wt` a linked worktree that the repository checked out at `root` registered itself?
-/// Fails closed: `wt/.git` must be a regular file naming an admin dir that is a direct child
-/// of the session's real `<common>/worktrees/`, whose `commondir` resolves to that same
-/// common dir and whose `gitdir` points back at `wt/.git`. A `.git` planted in the tree,
-/// a `.git` directory, or one naming an admin dir the agent made, is not.
+/// Does `wt` look like a linked worktree of the repository checked out at `root`: its `.git`
+/// a regular file naming a direct child of the session's real `<common>/worktrees/`, whose
+/// `commondir` resolves to that common dir and whose `gitdir` points back at `wt/.git`?
+/// This refuses a `.git` directory and an admin dir outside `worktrees/`, but it cannot tell
+/// an admin dir git made from one an agent wrote into `worktrees/`. So it only chooses an
+/// extra, worktree-relative spelling; callers still check the session-root spelling.
 pub fn registered_worktree_of(wt: &Path, root: &Path) -> bool {
     let dotgit = wt.join(".git");
     // Only the session's own root may have a `.git` directory.

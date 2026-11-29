@@ -509,7 +509,64 @@ async fn lease_check(
             false,
         );
     };
-    let protected = is_protected_at(d, &root, &rel);
+    let first = scope_check(d, session, &repo_id, &root, &rel, deadline).await;
+    // The session-root spelling is always checked too: a `.git` beneath the root (real or
+    // planted, they look the same on disk) may add the worktree-relative check, never
+    // replace this one.
+    let Some((sroot, alt)) =
+        root_spelling(d, session, input).filter(|(r, a)| *r != root || *a != rel)
+    else {
+        return first;
+    };
+    let second = scope_check(d, session, &repo_id, &sroot, &alt, deadline).await;
+    let denied = |v: &Value| decision_of(v) == Some("deny");
+    if denied(&first.0) {
+        return first;
+    }
+    if denied(&second.0) {
+        return second;
+    }
+    let ctx = join(&[context_of(&first.0), context_of(&second.0)]);
+    (output("PreToolUse", &ctx), first.1 && second.1)
+}
+
+fn decision_of(v: &Value) -> Option<&str> {
+    v["hookSpecificOutput"]["permissionDecision"].as_str()
+}
+
+fn context_of(v: &Value) -> &str {
+    v["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap_or("")
+}
+
+/// The edited file relative to the session's own (canonical) root, when it lies under it.
+fn root_spelling(d: &Daemon, session: &str, input: &Value) -> Option<(PathBuf, String)> {
+    let ti = &input["tool_input"];
+    let file = ti["file_path"]
+        .as_str()
+        .or_else(|| ti["notebook_path"].as_str())?;
+    let (root, cwd) = {
+        let st = d.st.lock().unwrap();
+        let s = st.sessions.get(session)?;
+        (s.repo.as_ref()?.root.clone(), s.cwd.clone()?)
+    };
+    let root = std::fs::canonicalize(root).ok()?;
+    let rel = repo::canonical_relative(&root, &cwd, file).filter(|r| r.len() <= MAX_FIELD)?;
+    Some((root, text::plain(&rel, MAX_FIELD)))
+}
+
+/// Renew or acquire the lease on one scope, with the holder warning or protected deny.
+async fn scope_check(
+    d: &Daemon,
+    session: &str,
+    repo_id: &str,
+    root: &Path,
+    rel: &str,
+    deadline: Instant,
+) -> (Value, bool) {
+    let (repo_id, rel) = (repo_id.to_string(), rel.to_string());
+    let protected = is_protected_at(d, root, &rel);
     let ttl_ms = d.cfg.lease_ttl.as_millis() as u64;
     let key = (repo_id.clone(), rel.clone());
     let token = d.st.lock().unwrap().sess(session).tokens.get(&key).copied();
