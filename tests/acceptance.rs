@@ -737,18 +737,16 @@ async fn protected_path_cannot_be_bypassed_by_spelling() {
         let r = hook(&n.b, pre_edit(SB, &n.repo_b, spelled)).await;
         assert_eq!(decision(&r).as_deref(), Some("deny"), "{spelled}: {r}");
     }
-    // A symlink that leaves the repository is outside it: no lease, no warning.
+    // A symlink that leaves the repository is outside it: no lease and no decision, only
+    // the note that the edit was not lease-checked (#24).
     let outside = n.dir.join("outside");
     std::fs::create_dir_all(&outside).unwrap();
     std::os::unix::fs::symlink(&outside, n.repo_b.join("out")).unwrap();
-    assert_eq!(
-        hook(&n.b, pre_edit(SB, &n.repo_b, "out/x.rs")).await,
-        json!({})
-    );
-    assert_eq!(
-        hook(&n.b, pre_edit(SB, &n.repo_b, "../../outside/y.rs")).await,
-        json!({})
-    );
+    for spelled in ["out/x.rs", "../../outside/y.rs"] {
+        let r = hook(&n.b, pre_edit(SB, &n.repo_b, spelled)).await;
+        assert_eq!(decision(&r), None, "{spelled}: {r}");
+        assert!(ctx(&r).contains("not lease-checked"), "{spelled}: {r}");
+    }
 }
 
 #[tokio::test]
