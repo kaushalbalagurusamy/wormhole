@@ -697,13 +697,20 @@ async fn scope_check(
     };
     match d.request(acquire, deadline).await {
         Err(HubError::Unavailable) => (output("PreToolUse", STALE_HUB), false),
-        Err(HubError::Rejected(e)) => (
-            output(
-                "PreToolUse",
-                &format!("[wormhole] Lease check failed: {}", text::one_line(&e, 200)),
-            ),
-            false,
-        ),
+        Err(HubError::Rejected(e)) => {
+            let t = format!("[wormhole] Lease check failed: {}", text::one_line(&e, 200));
+            // A protected path that could not be checked is refused, not waved through.
+            let out = if protected {
+                json!({"hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": format!("{t} The path is protected, so the edit was refused."),
+                }})
+            } else {
+                output("PreToolUse", &t)
+            };
+            (out, false)
+        }
         Ok(v) => match serde_json::from_value::<LeaseResult>(v) {
             Ok(LeaseResult::Granted { lease }) => {
                 d.st.lock()
