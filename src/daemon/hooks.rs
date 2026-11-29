@@ -294,7 +294,7 @@ pub(crate) fn take_inbox(d: &Daemon, session: &str) -> String {
     }
     // Delivered messages no longer hold the hub cursor back.
     if delivered {
-        let ack = d.st.lock().unwrap().ack_point();
+        let ack = d.st.lock().unwrap().ack_due();
         if let Some(seq) = ack {
             d.send_up(Up::Ack { seq });
         }

@@ -105,6 +105,20 @@ impl Sess {
 pub(crate) struct State {
     pub sessions: HashMap<String, Sess>,
     pub last_seq: Option<u64>,
+    /// The cursor last sent to the hub on this connection; cleared on reconnect.
+    pub acked: Option<u64>,
+}
+
+impl State {
+    /// The ack point, if it moved since the last one sent.
+    pub fn ack_due(&mut self) -> Option<u64> {
+        let a = self.ack_point();
+        if a == self.acked {
+            return None;
+        }
+        self.acked = a;
+        a
+    }
 }
 
 pub(crate) fn hms(ms: u64) -> String {
@@ -401,3 +415,21 @@ impl State {
 #[cfg(test)]
 #[path = "state_lifecycle_tests.rs"]
 mod lifecycle_tests;
+
+#[cfg(test)]
+mod ack_tests {
+    use super::*;
+
+    #[test]
+    fn ack_is_due_only_when_the_point_moves() {
+        let mut st = State::default();
+        assert_eq!(st.ack_due(), None, "nothing processed yet");
+        st.last_seq = Some(3);
+        assert_eq!(st.ack_due(), Some(3));
+        assert_eq!(st.ack_due(), None, "unchanged, so no second write");
+        st.last_seq = Some(5);
+        assert_eq!(st.ack_due(), Some(5));
+        st.acked = None; // a new connection
+        assert_eq!(st.ack_due(), Some(5), "resent after a reconnect");
+    }
+}
