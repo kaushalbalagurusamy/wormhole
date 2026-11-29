@@ -115,3 +115,34 @@ async fn refused_edit_in_a_nested_worktree_leaves_no_lease_behind() {
     let ls = b_leases(&n).await;
     assert!(ls.is_empty(), "refused edit left B holding {ls:?}");
 }
+
+#[tokio::test]
+async fn protected_path_the_hub_cannot_lease_is_refused() {
+    let n = net(Opts {
+        protected: vec!["secrets/**".into()],
+        ..Opts::default()
+    })
+    .await;
+    hook(&n.a, session_start(SA, &n.repo_a)).await;
+    hook(&n.b, session_start(SB, &n.repo_b)).await;
+    tool(&n.a, SA, "lease", json!({"scope": "secrets/**"}))
+        .await
+        .unwrap();
+    expect_deny(&n, &n.repo_b, "secrets/**/**/**/**/**/k").await;
+}
+
+#[tokio::test]
+async fn hook_cwd_in_a_separate_nested_repository_moves_the_session() {
+    let n = setup().await;
+    // A nested repository with its own git dir (a vendored clone), not a worktree of this one.
+    let sub = n.repo_b.join("secrets");
+    create_dir_all(sub.join(".git")).unwrap();
+    write(sub.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    write(
+        sub.join(".git/config"),
+        "[remote \"origin\"]\n\turl = git@example.com:team/vendored.git\n",
+    )
+    .unwrap();
+    let r = hook(&n.b, pre_edit(SB, &sub, "k")).await;
+    assert_eq!(decision(&r), None, "{r}");
+}
