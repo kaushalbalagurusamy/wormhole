@@ -194,7 +194,8 @@ async fn client(d: Arc<Daemon>, s: UnixStream) {
 
 async fn op(d: &Daemon, req: &Value, tx: &mpsc::UnboundedSender<Value>) -> Result<Value, String> {
     match req["op"].as_str().unwrap_or("") {
-        "ping" => Ok(json!({})),
+        // The build, so a session's MCP server (started from an older binary) can tell.
+        "ping" => Ok(json!({"commit": crate::COMMIT})),
         "hook" => Ok(hooks::handle(d, req["input"].clone()).await),
         "attach" => {
             let session = session_arg(req)?;
