@@ -65,6 +65,36 @@ fn git_dir(dotgit: &Path) -> Option<PathBuf> {
     })
 }
 
+/// The canonical git common dir of the checkout at `root`, and, for a linked worktree, whether
+/// the repository's own record (`<admin>/gitdir`) points back at this checkout.
+fn common_dir(root: &Path) -> Option<(PathBuf, bool)> {
+    let gitdir = git_dir(&root.join(".git"))?;
+    let common = std::fs::read_to_string(gitdir.join("commondir"))
+        .map(|c| gitdir.join(c.trim()))
+        .unwrap_or_else(|_| gitdir.clone());
+    // A main checkout's `.git` is the common dir itself; a linked one must be linked back.
+    let linked_back = root.join(".git").is_dir()
+        || std::fs::read_to_string(gitdir.join("gitdir")).is_ok_and(|g| {
+            let g = PathBuf::from(g.trim());
+            let g = if g.is_absolute() { g } else { gitdir.join(g) };
+            g.parent()
+                .and_then(|p| std::fs::canonicalize(p).ok())
+                .zip(std::fs::canonicalize(root).ok())
+                .is_some_and(|(a, b)| a == b)
+        });
+    Some((std::fs::canonicalize(common).ok()?, linked_back))
+}
+
+/// Is `wt` a linked worktree that the repository checked out at `root` registered itself?
+/// A `.git` planted in a subdirectory, even one copying the config or pointing at a real
+/// worktree's admin dir, is not.
+pub fn registered_worktree_of(wt: &Path, root: &Path) -> bool {
+    match (common_dir(wt), common_dir(root)) {
+        (Some((a, linked)), Some((b, _))) => linked && a == b,
+        _ => false,
+    }
+}
+
 /// `key` in `[section]` of a git config file, compared as git does: section and key names
 /// without case, a quoted subsection exactly.
 fn config_value(config: &str, section: &str, key: &str) -> Option<String> {

@@ -51,7 +51,13 @@ async fn status(root: &Path, deadline: Instant) -> Option<(Vec<String>, bool)> {
     cmd.args(["--no-optional-locks", "-c", "core.fsmonitor=false"])
         .args(["-c", "core.untrackedCache=false", "-C"])
         .arg(root)
-        .args(["status", "--porcelain=v1", "-z", "--no-renames"])
+        .args([
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--no-renames",
+            "--ignore-submodules=all",
+        ])
         .arg("--untracked-files=all")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .stdin(std::process::Stdio::null())
@@ -201,6 +207,7 @@ pub(super) async fn post(
         // Cleaned as `tool_path` cleans, so the scope is the one an Edit would take.
         .map(|p| text::plain(&p, MAX_FIELD))
         .collect();
+    paths.sort();
     paths.dedup();
     let mut notes = Vec::new();
     if snap.truncated || truncated {

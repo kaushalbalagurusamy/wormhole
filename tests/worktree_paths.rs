@@ -295,3 +295,18 @@ async fn submodule_edit_keeps_todays_path() {
         "{ls:?}"
     );
 }
+
+#[tokio::test]
+async fn planted_git_dir_cannot_unprotect_a_path() {
+    // A `.git` planted inside the checkout with the same id is not a worktree of the
+    // repository, so a root-anchored protected glob still applies to the path under it.
+    let opts = Opts {
+        protected: vec!["vendor/**".into()],
+        ..Opts::default()
+    };
+    let n = held_by_a(opts, "vendor/**").await;
+    let fake = make_repo(&n.repo_b.join("vendor/x"));
+    let r = hook(&n.b, edit(SB, &n.repo_b, &fake.join("src/lib.rs"))).await;
+    assert_eq!(decision(&r).as_deref(), Some("deny"), "{r}");
+    assert!(warning(&r).contains(SA), "{r}");
+}

@@ -355,12 +355,16 @@ fn resolve(r: &repo::RepoInfo, cwd: &Path, file: &str) -> Option<(PathBuf, Strin
     } else {
         near.parent()
     };
-    if let Some(f) = dir.and_then(repo::find).filter(|f| f.id == r.id) {
+    let root = std::fs::canonicalize(&r.root).ok()?;
+    // Only the session's own checkout or a worktree its repository registered: a planted
+    // `.git` with a copied config must not move a path out from under a protected glob.
+    if let Some(f) = dir.and_then(repo::find).filter(|f| {
+        f.id == r.id && (f.root == root || repo::registered_worktree_of(&f.root, &root))
+    }) {
         if let Some(rel) = repo::canonical_relative(&f.root, cwd, file) {
             return Some((f.root, rel));
         }
     }
-    let root = std::fs::canonicalize(&r.root).ok()?;
     let rel = repo::canonical_relative(&root, cwd, file)?;
     Some((root, rel))
 }
@@ -802,6 +806,11 @@ mod tests {
         create_dir_all(&admin).unwrap();
         write(admin.join("commondir"), "../..\n").unwrap();
         write(admin.join("HEAD"), "ref: refs/heads/f\n").unwrap();
+        write(
+            admin.join("gitdir"),
+            format!("{}\n", wt.join(".git").display()),
+        )
+        .unwrap();
         create_dir_all(wt.join("src")).unwrap();
         write(wt.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
     }
@@ -853,6 +862,20 @@ mod tests {
         );
         assert_eq!(at("src/new.rs"), Some((proj.clone(), "src/new.rs".into())));
         assert_eq!(at("../other/x.rs"), None);
+        // A planted `.git` with a copied config, or pointing at a real worktree's admin dir,
+        // does not re-root a path inside the checkout.
+        repo_at(
+            &proj.join("src/auth"),
+            Some("git@example.com:team/proj.git"),
+        );
+        assert_eq!(at("src/auth/login.rs").unwrap().1, "src/auth/login.rs");
+        create_dir_all(proj.join("src/pay")).unwrap();
+        write(
+            proj.join("src/pay/.git"),
+            format!("gitdir: {}\n", proj.join(".git/worktrees/n").display()),
+        )
+        .unwrap();
+        assert_eq!(at("src/pay/card.rs").unwrap().1, "src/pay/card.rs");
 
         let r = repo::find(&lo).unwrap();
         assert_eq!(
