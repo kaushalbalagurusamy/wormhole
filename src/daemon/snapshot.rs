@@ -28,7 +28,16 @@ fn notice_value(n: &Notice) -> Value {
 }
 
 fn to_json(st: &State, budget: usize) -> Value {
-    let mut sessions: Vec<(&String, &super::state::Sess)> = st.sessions.iter().collect();
+    // Live sessions only (as the heartbeat counts them), plus quiet ones still holding
+    // notices, so a session that crashed long ago does not come back with every update.
+    let live = |s: &super::state::Sess| {
+        let idle = s.last_active.elapsed();
+        !s.subs.is_empty()
+            || idle < Duration::from_secs(1800)
+            || (!s.inbox.is_empty() && idle < Duration::from_secs(24 * 3600))
+    };
+    let mut sessions: Vec<(&String, &super::state::Sess)> =
+        st.sessions.iter().filter(|(_, s)| live(s)).collect();
     sessions.sort_by_key(|(_, s)| s.last_active.elapsed());
     sessions.truncate(MAX_SESSIONS);
     // Keep the newest notices that fit the byte budget (block text dominates the size).
@@ -233,6 +242,8 @@ mod tests {
         s.notify(n(40, "first"));
         s.notify(n(41, "second"));
         st.sess("s2");
+        // Quiet for a day with nothing waiting: not carried over.
+        st.sess("gone").last_active = Instant::now() - Duration::from_secs(25 * 3600);
         save(&st, &d).unwrap();
         let m = std::fs::metadata(path(&d)).unwrap();
         assert_eq!(m.permissions().mode() & 0o777, 0o600);
@@ -241,6 +252,7 @@ mod tests {
         assert!(!path(&d).exists());
         assert_eq!(back.last_seq, Some(42));
         assert!(back.sessions.contains_key("s2"));
+        assert!(!back.sessions.contains_key("gone"));
         let s = &back.sessions["s1"];
         assert_eq!(s.task, "fixing");
         assert_eq!(s.cwd.as_deref(), Some(d.as_path()));

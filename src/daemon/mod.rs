@@ -295,13 +295,9 @@ pub async fn start(cfg: DaemonConfig) -> Result<DaemonHandle, String> {
             .parent()
             .ok_or("socket path has no directory")?,
     )?;
-    let snapshot_dir = cfg
-        .socket_path
-        .parent()
-        .ok_or("socket path has no directory")?;
     let d = Arc::new(Daemon {
         cfg: cfg.clone(),
-        st: Mutex::new(snapshot::load(snapshot_dir)),
+        st: Mutex::new(State::default()),
         link: Link::default(),
         http_port: AtomicU64::new(0),
         hook_token: hook_token.clone(),
@@ -315,6 +311,10 @@ pub async fn start(cfg: DaemonConfig) -> Result<DaemonHandle, String> {
         .map_err(|e| format!("bind {}: {e}", cfg.http_listen))?;
     let http_addr = http.local_addr().map_err(|e| e.to_string())?;
     d.http_port.store(http_addr.port() as u64, Ordering::SeqCst);
+    // After the last step that can fail, since loading deletes the snapshot.
+    if let Some(dir) = cfg.socket_path.parent() {
+        *d.st.lock().unwrap() = snapshot::load(dir);
+    }
     let mut tasks = vec![
         tokio::spawn(link_loop(d.clone())),
         tokio::spawn(heartbeat(d.clone())),
