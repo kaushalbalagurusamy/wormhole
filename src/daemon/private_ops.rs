@@ -253,26 +253,32 @@ fn read_body_file(d: &Daemon, session: &str, f: &str) -> Result<String, String> 
             .get(session)
             .and_then(|s| s.repo.as_ref().map(|r| r.root.clone()))
             .ok_or("body_file needs a session in a git repository")?;
-    let policy = d
-        .cfg
-        .delegation_policy
-        .as_ref()
-        .and_then(|p| crate::delegation::Policy::load(p).ok());
+    // A policy that does not load refuses: falling back to defaults could allow what it denies.
+    let policy = match &d.cfg.delegation_policy {
+        Some(p) => Some(
+            crate::delegation::Policy::load(p)
+                .map_err(|e| format!("body_file refused: delegation policy: {e}"))?,
+        ),
+        None => None,
+    };
     open_confined(&root, &d.private_dir, f, &|rel| {
         super::hooks::is_protected(d, session, rel) || deny_hit(policy.as_ref(), rel)
     })
 }
 
-/// The delegation denylist's paths: the policy's when it has one, and the built-in secret
-/// globs always (a policy can only add to them here).
+/// The delegation denylist's paths: a loaded policy's own, else the built-in secret globs.
 fn deny_hit(policy: Option<&crate::delegation::Policy>, rel: &str) -> bool {
-    let lower = crate::delegation::normalize_path(rel)
-        .unwrap_or_else(|| rel.to_string())
-        .to_lowercase();
-    crate::delegation::DEFAULT_DENY_PATHS
-        .iter()
-        .any(|g| crate::glob::matches(g, &lower))
-        || policy.is_some_and(|p| p.denied_path(rel).is_some())
+    match policy {
+        Some(p) => p.denied_path(rel).is_some(),
+        None => {
+            let lower = crate::delegation::normalize_path(rel)
+                .unwrap_or_else(|| rel.to_string())
+                .to_lowercase();
+            crate::delegation::DEFAULT_DENY_PATHS
+                .iter()
+                .any(|g| crate::glob::matches(g, &lower))
+        }
+    }
 }
 
 /// The `send_private` tool: every check before anything private is sent, then one sealed
