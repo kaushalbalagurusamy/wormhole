@@ -1295,3 +1295,41 @@ async fn a_full_size_body_of_escaped_characters_still_fits() {
         format!("Private item {seq} from alice@machine-a:\n{body}")
     );
 }
+
+#[tokio::test]
+async fn a_sender_key_is_pinned_only_after_its_item_opens() {
+    let p = setup().await;
+    let bob = PublicKey::from(<[u8; 32]>::try_from(unhex(&wait_key(&p.hub, "bob").await)).unwrap());
+    let erin_sk = SecretKey::generate(&mut OsRng);
+    let mut erin = Raw::connect(p.hub.addr, "erin@machine-e", &["private"]).await;
+    erin.req(json!({"type": "key_publish", "public": hex(erin_sk.public_key().as_bytes())}))
+        .await
+        .unwrap();
+    erin.hello("se", &proj_id()).await;
+    let exp = now_ms() + 3_600_000;
+    let id = "0123456789abcdef0123456789abcdef";
+    // Sealed by another key than the one erin published: it cannot open.
+    let other = SecretKey::generate(&mut OsRng);
+    let ct = seal(
+        &other,
+        &bob,
+        &header(id, "erin@machine-e", "bob@machine-b", exp),
+        "x",
+    );
+    let seq = erin
+        .req(
+            json!({"type": "send_private", "session": "se", "to": {"kind": "user", "id": "bob"},
+                    "id": id, "expires": exp, "burn": true,
+                    "items": [{"machine": "machine-b", "ct": ct}]}),
+        )
+        .await
+        .unwrap()["seq"]
+        .as_u64()
+        .unwrap();
+    assert!(read_priv(&p.b, "sb", json!({"id": seq}))
+        .await
+        .unwrap_err()
+        .contains("could not be opened"));
+    let pins = op(&p.b, "keys", json!({})).await.unwrap()["pins"].clone();
+    assert!(pins.get("erin@machine-e").is_none(), "{pins}");
+}

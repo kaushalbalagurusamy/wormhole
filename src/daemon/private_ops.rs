@@ -420,7 +420,6 @@ pub(super) async fn read(
     let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
     let sender = format!("{}@{}", s("from_user"), s("from_machine"));
     let expires = v["expires"].as_u64().unwrap_or(0);
-    check_pin(d, &sender, &s("from_public"))?;
     let plain = private::open(&d.private_key, &s("from_public"), &s("ct")).ok_or_else(|| {
         format!("item {seq} could not be opened: it was altered or not sealed for this machine")
     })?;
@@ -436,6 +435,8 @@ pub(super) async fn read(
         .ok_or_else(|| {
             format!("item {seq}'s sealed header does not match the hub's envelope; refused")
         })?;
+    // Pinned only once the item opened and matched, so a bad key is never pinned on first use.
+    check_pin(d, &sender, &s("from_public"))?;
     let shown = crate::text::plain(&sender, MAX_FIELD);
     let inline = args["inline"].as_bool().unwrap_or(false) || !d.cfg.private.file_out;
     let out = if inline {

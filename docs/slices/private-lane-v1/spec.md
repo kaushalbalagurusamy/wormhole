@@ -168,11 +168,12 @@ No hook output, channel push or inbox ever carries the plaintext.
 Arguments: `id` (the item seq, integer), optional `inline` (bool). Steps:
 1. hub has `private` (same error as send);
 2. `PrivateFetch`;
-3. pin check of `from_public` for `from_user@from_machine` (section 1);
-4. open the box; failure -> `item <seq> could not be opened: it was altered or not sealed for this machine`;
-5. parse the plaintext and compare its header with the envelope: `id`, `from` = `from_user@from_machine`,
+3. open the box; failure -> `item <seq> could not be opened: it was altered or not sealed for this machine`;
+4. parse the plaintext and compare its header with the envelope: `id`, `from` = `from_user@from_machine`,
    `to` = this daemon's identity, `expires`. Any difference ->
    `item <seq>'s sealed header does not match the hub's envelope; refused`;
+5. pin check of `from_public` for `from_user@from_machine` (section 1), only now, so a key whose item does
+   not open and match is never pinned;
 6. output:
    - `inline=true`, or the config's `file_out = false`: reply
      `Private item <seq> from <user>@<machine>:\n<body>`;
