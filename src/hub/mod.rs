@@ -246,12 +246,14 @@ pub async fn start(cfg: HubConfig) -> Result<HubHandle, String> {
         return Err("log_max_entries must be at least 1".into());
     }
     let store = Store::open(&cfg.db)?;
-    let mut hub = Hub::new(store, cfg.identity.clone());
+    let mut hub = Hub::new(
+        store,
+        Identifier::with_allowlist(cfg.identity.clone(), cfg.allow_users.clone()),
+    );
     hub.log_max_entries = cfg.log_max_entries;
     hub.log_max_age_secs = cfg.log_max_age_secs;
     hub.target_file = cfg.target_file.clone();
     hub.refresh_target();
-    hub.ident = Identifier::with_allowlist(cfg.identity.clone(), cfg.allow_users.clone());
     hub.tls = tls.clone();
     let hub = Arc::new(hub);
     let listener = tokio::net::TcpListener::bind(cfg.listen)
@@ -607,14 +609,14 @@ fn db<T>(r: rusqlite::Result<T>) -> Result<T, String> {
 }
 
 impl Hub {
-    fn new(store: Store, identity: IdentityConfig) -> Hub {
+    fn new(store: Store, ident: Identifier) -> Hub {
         let (tx, _) = broadcast::channel(1024);
         let (kick, _) = broadcast::channel(16);
         Hub {
             store: Mutex::new(store),
             tx,
             sessions: Mutex::new(HashMap::new()),
-            ident: Identifier::new(identity),
+            ident,
             kick,
             endpoint: std::sync::OnceLock::new(),
             tls: None,
@@ -1429,7 +1431,10 @@ mod tests {
     use super::*;
 
     fn hub() -> Hub {
-        Hub::new(Store::open_memory().unwrap(), IdentityConfig::Static)
+        Hub::new(
+            Store::open_memory().unwrap(),
+            Identifier::new(IdentityConfig::Static),
+        )
     }
 
     fn p(u: &str, m: &str) -> Peer {
