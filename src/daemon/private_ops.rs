@@ -108,53 +108,99 @@ fn body_arg(d: &Daemon, session: &str, args: &Value) -> Result<String, String> {
     Ok(body)
 }
 
-/// `f` resolved inside the repository `root` (symlinks followed), never under the daemon's
-/// own directory `state`.
+const PROTECTED: &str = "body_file is a protected file";
+const OUTSIDE: &str = "body_file is outside the repository";
+const CHANGED: &str = "body_file changed while it was read";
+
+fn cannot(e: std::io::Error) -> String {
+    format!("cannot read body_file: {e}")
+}
+
+/// `f` resolved inside the canonical repository `root` (symlinks followed), never under the
+/// daemon's canonical directory `state`.
 fn confine(root: &Path, state: &Path, f: &str) -> Result<PathBuf, String> {
     let rel = Path::new(f);
     if rel.is_absolute() || rel.components().any(|c| c == Component::ParentDir) {
         return Err("body_file must be a path relative to the repository".into());
     }
-    let cannot = |e: std::io::Error| format!("cannot read body_file: {e}");
-    let root = std::fs::canonicalize(root).map_err(cannot)?;
     let p = std::fs::canonicalize(root.join(rel)).map_err(cannot)?;
-    if !p.starts_with(&root) {
-        return Err("body_file is outside the repository".into());
-    }
-    let state = std::fs::canonicalize(state).unwrap_or_else(|_| state.to_path_buf());
-    if p.starts_with(&state) {
-        return Err(PROTECTED.into());
-    }
+    within(root, state, &p)?;
     Ok(p)
 }
 
-const PROTECTED: &str = "body_file is a protected file";
-
-/// The text of a `body_file`: a regular file in the session's repository, not protected,
-/// at most `MAX_BODY` bytes.
-fn read_body_file(d: &Daemon, session: &str, f: &str) -> Result<String, String> {
-    use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
-    let root =
-        d.st.lock()
-            .unwrap()
-            .sessions
-            .get(session)
-            .and_then(|s| s.repo.as_ref().map(|r| r.root.clone()))
-            .ok_or("body_file needs a session in a git repository")?;
-    let p = confine(&root, &d.private_dir, f)?;
-    let rel = std::fs::canonicalize(&root)
-        .ok()
-        .and_then(|r| {
-            p.strip_prefix(r)
-                .ok()
-                .map(|x| x.to_string_lossy().into_owned())
-        })
-        .unwrap_or_default();
-    if super::hooks::is_protected(d, session, &rel) {
+/// The repository-relative form of the canonical path `p`, refused outside `root` or under
+/// `state`.
+fn within(root: &Path, state: &Path, p: &Path) -> Result<String, String> {
+    let rel = p.strip_prefix(root).map_err(|_| OUTSIDE.to_string())?;
+    if p.starts_with(state) {
         return Err(PROTECTED.into());
     }
-    let cannot = |e: std::io::Error| format!("cannot read body_file: {e}");
+    Ok(rel.to_string_lossy().into_owned())
+}
+
+/// The path an open file really has, from its descriptor.
+#[cfg(target_os = "macos")]
+fn fd_path(f: &std::fs::File) -> std::io::Result<PathBuf> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    let mut buf = [0u8; libc::PATH_MAX as usize];
+    // SAFETY: F_GETPATH writes at most MAXPATHLEN (PATH_MAX, 1024) bytes, NUL-terminated,
+    // into `buf`, which is that long; the descriptor stays open for the call.
+    let r = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) };
+    if r == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let n = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    Ok(PathBuf::from(std::ffi::OsStr::from_bytes(&buf[..n])))
+}
+
+#[cfg(target_os = "linux")]
+fn fd_path(f: &std::fs::File) -> std::io::Result<PathBuf> {
+    use std::os::fd::AsRawFd;
+    std::fs::read_link(format!("/proc/self/fd/{}", f.as_raw_fd()))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn fd_path(_: &std::fs::File) -> std::io::Result<PathBuf> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+/// The file actually opened: its real path is confined like the requested one and still
+/// names the opened inode. Returns its repository-relative path.
+fn check_opened(file: &std::fs::File, root: &Path, state: &Path) -> Result<String, String> {
+    use std::os::unix::fs::MetadataExt;
+    let real = fd_path(file).map_err(cannot)?;
+    let opened = file.metadata().map_err(cannot)?;
+    let now = std::fs::metadata(&real).map_err(|_| CHANGED.to_string())?;
+    if (opened.dev(), opened.ino()) != (now.dev(), now.ino()) {
+        return Err(CHANGED.into());
+    }
+    within(root, state, &real)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs between the path checks and the open, to race them in tests.
+    static BEFORE_OPEN: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The text of `body_file` `f` in repository `root`: confined, a regular file, not under the
+/// daemon directory `state` and not `denied` (by repository-relative path), checked on the
+/// path and again on the opened file, at most `MAX_BODY` bytes.
+fn open_confined(
+    root: &Path,
+    state: &Path,
+    f: &str,
+    denied: &dyn Fn(&str) -> bool,
+) -> Result<String, String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let root = std::fs::canonicalize(root).map_err(cannot)?;
+    let state = std::fs::canonicalize(state).unwrap_or_else(|_| state.to_path_buf());
+    let p = confine(&root, &state, f)?;
+    if denied(&within(&root, &state, &p)?) {
+        return Err(PROTECTED.into());
+    }
     let too_large = || format!("private body too large (max {MAX_BODY} bytes)");
     let m = std::fs::symlink_metadata(&p).map_err(cannot)?;
     if !m.is_file() {
@@ -163,6 +209,12 @@ fn read_body_file(d: &Daemon, session: &str, f: &str) -> Result<String, String> 
     if m.len() > MAX_BODY as u64 {
         return Err(too_large());
     }
+    #[cfg(test)]
+    BEFORE_OPEN.with(|h| {
+        if let Some(h) = h.borrow().as_ref() {
+            h()
+        }
+    });
     // O_NONBLOCK so a file swapped for a FIFO after the check cannot hang the daemon.
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -172,6 +224,9 @@ fn read_body_file(d: &Daemon, session: &str, f: &str) -> Result<String, String> 
     if !file.metadata().map_err(cannot)?.is_file() {
         return Err("body_file is not a regular file".into());
     }
+    if denied(&check_opened(&file, &root, &state)?) {
+        return Err(PROTECTED.into());
+    }
     let mut body = String::new();
     file.take(MAX_BODY as u64 + 1)
         .read_to_string(&mut body)
@@ -180,6 +235,20 @@ fn read_body_file(d: &Daemon, session: &str, f: &str) -> Result<String, String> 
         return Err(too_large());
     }
     Ok(body)
+}
+
+/// The text of a `body_file` in the session's repository.
+fn read_body_file(d: &Daemon, session: &str, f: &str) -> Result<String, String> {
+    let root =
+        d.st.lock()
+            .unwrap()
+            .sessions
+            .get(session)
+            .and_then(|s| s.repo.as_ref().map(|r| r.root.clone()))
+            .ok_or("body_file needs a session in a git repository")?;
+    open_confined(&root, &d.private_dir, f, &|rel| {
+        super::hooks::is_protected(d, session, rel)
+    })
 }
 
 /// The `send_private` tool: every check before anything private is sent, then one sealed
@@ -404,29 +473,59 @@ mod tests {
         }
     }
 
+    fn body_file_dirs(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let base = std::env::temp_dir().join(format!("wh-bodyfile-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("repo/.run")).unwrap();
+        let base = std::fs::canonicalize(&base).unwrap();
+        std::fs::write(base.join("repo/secret.txt"), "s").unwrap();
+        std::fs::write(base.join("repo/.run/private-key"), "k").unwrap();
+        std::fs::write(base.join("outside.txt"), "outside").unwrap();
+        (base.clone(), base.join("repo"), base.join("repo/.run"))
+    }
+
     #[test]
     fn body_file_stays_in_the_repository_and_out_of_the_daemon_directory() {
-        let base = std::env::temp_dir().join(format!("wh-bodyfile-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        let (repo, state) = (base.join("repo"), base.join("repo/.run"));
-        std::fs::create_dir_all(&state).unwrap();
-        std::fs::write(repo.join("secret.txt"), "s").unwrap();
-        std::fs::write(state.join("private-key"), "k").unwrap();
-        std::fs::write(base.join("outside.txt"), "o").unwrap();
+        let (base, repo, state) = body_file_dirs("paths");
         std::os::unix::fs::symlink(base.join("outside.txt"), repo.join("link")).unwrap();
-        assert!(confine(&repo, &state, "secret.txt").is_ok());
-        let err = |f: &str| confine(&repo, &state, f).unwrap_err();
+        let read = |f: &str| open_confined(&repo, &state, f, &|_| false);
+        assert_eq!(read("secret.txt").unwrap(), "s");
         assert_eq!(
-            err("/etc/hosts"),
+            read("/etc/hosts").unwrap_err(),
             "body_file must be a path relative to the repository"
         );
         assert_eq!(
-            err("../outside.txt"),
+            read("../outside.txt").unwrap_err(),
             "body_file must be a path relative to the repository"
         );
-        assert_eq!(err("link"), "body_file is outside the repository");
-        assert_eq!(err(".run/private-key"), PROTECTED);
-        assert!(err("missing").starts_with("cannot read body_file: "));
+        assert_eq!(read("link").unwrap_err(), OUTSIDE);
+        assert_eq!(read(".run/private-key").unwrap_err(), PROTECTED);
+        assert!(read("missing")
+            .unwrap_err()
+            .starts_with("cannot read body_file: "));
+        let denied = open_confined(&repo, &state, "secret.txt", &|rel| rel == "secret.txt");
+        assert_eq!(denied.unwrap_err(), PROTECTED);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn the_opened_file_is_checked_not_only_its_path() {
+        let (base, repo, state) = body_file_dirs("opened");
+        let outside = std::fs::File::open(base.join("outside.txt")).unwrap();
+        assert_eq!(check_opened(&outside, &repo, &state).unwrap_err(), OUTSIDE);
+        let inside = std::fs::File::open(repo.join("secret.txt")).unwrap();
+        assert_eq!(check_opened(&inside, &repo, &state).unwrap(), "secret.txt");
+        // Swap the checked file for a symlink to an outside file just before the open.
+        let (target, link) = (base.join("outside.txt"), repo.join("secret.txt"));
+        BEFORE_OPEN.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                std::fs::remove_file(&link).unwrap();
+                std::os::unix::fs::symlink(&target, &link).unwrap();
+            }))
+        });
+        let r = open_confined(&repo, &state, "secret.txt", &|_| false);
+        BEFORE_OPEN.with(|h| *h.borrow_mut() = None);
+        assert!(r.is_err(), "{r:?}");
         std::fs::remove_dir_all(&base).unwrap();
     }
 

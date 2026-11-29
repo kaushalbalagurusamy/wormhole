@@ -128,6 +128,10 @@ text), optional `ttl_seconds`, optional `burn`. Checks, in order, all before any
    - only a regular file (checked before opening, then opened `O_NOFOLLOW|O_NONBLOCK` and checked again), else
      `body_file is not a regular file`; the length is checked from the metadata and the read is capped at
      `MAX_BODY + 1` bytes;
+   - after the open, the file's real path is taken from the descriptor (`F_GETPATH` on macOS,
+     `/proc/self/fd/N` on Linux) and its `(st_dev, st_ino)` compared with a fresh stat of that path, else
+     `body_file changed while it was read`; that real path must pass the repository, daemon-directory and
+     protected checks again, with the same errors;
 4. `ttl_seconds` above 604800 -> `ttl_seconds must be at most 604800 (7 days)`; 0 or absent -> config default;
 5. `Keys {to}`; no keys -> `user:` target: `<login> has no machine that accepts private messages; nothing was sent`;
    `session:` target: `session <id> is on a machine that does not accept private messages; nothing was sent`;
