@@ -938,6 +938,7 @@ async fn body_file_cannot_reach_outside_the_repository_or_protected_files() {
     std::fs::write(repo.join(".env"), SECRET).unwrap();
     std::fs::write(repo.join("src/.env.local"), SECRET).unwrap();
     std::os::unix::fs::symlink(&outside, repo.join("src/link.txt")).unwrap();
+    std::fs::hard_link(&outside, repo.join("src/hard.txt")).unwrap();
     let key = a.socket_path.parent().unwrap().join("private-key");
     std::os::unix::fs::symlink(&key, repo.join("src/key-link")).unwrap();
     std::fs::write(repo.join("src/big.txt"), "x".repeat(4097)).unwrap();
@@ -975,6 +976,10 @@ async fn body_file_cannot_reach_outside_the_repository_or_protected_files() {
     refused(
         &send(json!("src/.env.local")).await.unwrap_err(),
         "protected",
+    );
+    refused(
+        &send(json!("src/hard.txt")).await.unwrap_err(),
+        "body_file has more than one link",
     );
     refused(&send(json!("src")).await.unwrap_err(), "not a regular file");
     let fifo_err = tokio::time::timeout(Duration::from_secs(5), send(json!("src/fifo")))

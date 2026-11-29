@@ -228,8 +228,13 @@ fn open_confined(
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(&p)
         .map_err(cannot)?;
-    if !file.metadata().map_err(cannot)?.is_file() {
+    let fm = file.metadata().map_err(cannot)?;
+    if !fm.is_file() {
         return Err("body_file is not a regular file".into());
+    }
+    // A hard link carries no path back to the file it shares, so no path check can confine it.
+    if std::os::unix::fs::MetadataExt::nlink(&fm) > 1 {
+        return Err("body_file has more than one link; refused".into());
     }
     if denied(&check_opened(&file, &root, &state)?) {
         return Err(PROTECTED.into());

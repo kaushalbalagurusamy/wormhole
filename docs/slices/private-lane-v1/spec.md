@@ -131,7 +131,8 @@ text), optional `ttl_seconds`, optional `burn`. Checks, in order, all before any
    - a configured delegation policy that fails to load refuses the send:
      `body_file refused: delegation policy: <load error>` (never a fallback to the defaults);
    - only a regular file (checked before opening, then opened `O_NOFOLLOW|O_NONBLOCK` and checked again), else
-     `body_file is not a regular file`; the length is checked from the metadata and the read is capped at
+     `body_file is not a regular file`; a file with more than one hard link is refused
+     (`body_file has more than one link; refused`), since no path check can confine a hard link; the length is checked from the metadata and the read is capped at
      `MAX_BODY + 1` bytes;
    - after the open, the file's real path is taken from the descriptor (`F_GETPATH` on macOS,
      `/proc/self/fd/N` on Linux) and its `(st_dev, st_ino)` compared with a fresh stat of that path, else
