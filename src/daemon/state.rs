@@ -340,6 +340,23 @@ impl State {
                     }
                 }
             }
+            // The hub dropped this session's leases after its heartbeats stopped.
+            "lease.released" if s("reason") == "session timed out" => {
+                let key = (s("repo"), s("scope"));
+                if let Some(sess) = self.sessions.get_mut(&e.session) {
+                    if sess.tokens.get(&key).copied() == d["token"].as_u64()
+                        && sess.explicit.remove(&key)
+                    {
+                        let body = format!(
+                            "This session's lease on {} in {} was released at {} because this session timed out at the hub (no heartbeat for 120 s); other sessions are no longer warned about it. Take it again with wormhole_lease if you still need it.",
+                            text::attr(&key.1),
+                            text::attr(&key.0),
+                            hms(e.ts)
+                        );
+                        sess.notify(notice(e, "wormhole-lease", "lease_released", &body, false));
+                    }
+                }
+            }
             // Tokens are kept through expiry on purpose: the next edit presents the old token,
             // the hub rejects it (fencing), and the session is told its lease is no longer valid.
             _ => {}
