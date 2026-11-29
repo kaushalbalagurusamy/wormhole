@@ -184,11 +184,29 @@ pub struct HubHandle {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RemoteAddr(pub SocketAddr);
 
-impl
-    axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, tokio::net::TcpListener>>
+/// The plain listener, with no-delay on each accepted socket: hook requests are small
+/// request/reply frames that Nagle would hold back waiting for an ACK.
+struct NoDelay(tokio::net::TcpListener);
+
+impl axum::serve::Listener for NoDelay {
+    type Io = tokio::net::TcpStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        let (io, addr) = axum::serve::Listener::accept(&mut self.0).await;
+        let _ = io.set_nodelay(true);
+        (io, addr)
+    }
+
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.0.local_addr()
+    }
+}
+
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, NoDelay>>
     for RemoteAddr
 {
-    fn connect_info(stream: axum::serve::IncomingStream<'_, tokio::net::TcpListener>) -> Self {
+    fn connect_info(stream: axum::serve::IncomingStream<'_, NoDelay>) -> Self {
         RemoteAddr(*stream.remote_addr())
     }
 }
@@ -252,13 +270,15 @@ pub async fn start(cfg: HubConfig) -> Result<HubHandle, String> {
         return Err("log_max_entries must be at least 1".into());
     }
     let store = Store::open(&cfg.db)?;
-    let mut hub = Hub::new(store, cfg.identity.clone());
+    let mut hub = Hub::new(
+        store,
+        Identifier::with_allowlist(cfg.identity.clone(), cfg.allow_users.clone()),
+    );
     hub.log_max_entries = cfg.log_max_entries;
     hub.log_max_age_secs = cfg.log_max_age_secs;
     hub.target_file = cfg.target_file.clone();
     hub.private_log_row = cfg.private_log_row;
     hub.refresh_target();
-    hub.ident = Identifier::with_allowlist(cfg.identity.clone(), cfg.allow_users.clone());
     hub.tls = tls.clone();
     let hub = Arc::new(hub);
     let listener = tokio::net::TcpListener::bind(cfg.listen)
@@ -274,7 +294,7 @@ pub async fn start(cfg: HubConfig) -> Result<HubHandle, String> {
     let server = match tls {
         None => tokio::spawn(async move {
             let _ = axum::serve(
-                listener,
+                NoDelay(listener),
                 app.into_make_service_with_connect_info::<RemoteAddr>(),
             )
             .await;
@@ -526,10 +546,6 @@ pub(crate) fn host_allowed(host: &str, listen: SocketAddr, names: &[String]) -> 
     })
 }
 
-fn now() -> u64 {
-    now_ms()
-}
-
 fn field(name: &str, s: &str) -> Result<(), String> {
     if s.is_empty() || s.len() > MAX_FIELD || s.chars().any(text::unsafe_in_name) {
         return Err(format!("invalid {name}"));
@@ -619,14 +635,14 @@ fn db<T>(r: rusqlite::Result<T>) -> Result<T, String> {
 }
 
 impl Hub {
-    fn new(store: Store, identity: IdentityConfig) -> Hub {
+    fn new(store: Store, ident: Identifier) -> Hub {
         let (tx, _) = broadcast::channel(1024);
         let (kick, _) = broadcast::channel(16);
         Hub {
             store: Mutex::new(store),
             tx,
             sessions: Mutex::new(HashMap::new()),
-            ident: Identifier::new(identity),
+            ident,
             kick,
             endpoint: std::sync::OnceLock::new(),
             tls: None,
@@ -809,7 +825,7 @@ impl Hub {
     /// Append to the log and fan out, in sequence order.
     fn emit(&self, kind: &str, peer: &Peer, session: &str, data: Value) -> Result<Event, String> {
         let st = self.store.lock().unwrap();
-        let e = db(st.append(now(), kind, &peer.user, &peer.machine, session, data))?;
+        let e = db(st.append(now_ms(), kind, &peer.user, &peer.machine, session, data))?;
         let _ = self.tx.send(e.clone());
         Ok(e)
     }
@@ -844,7 +860,7 @@ impl Hub {
     }
 
     fn handle(&self, peer: &Peer, req: Request) -> Result<Value, String> {
-        let t = now();
+        let t = now_ms();
         match req {
             Request::Hello {
                 session,
@@ -1587,7 +1603,7 @@ impl Hub {
             .map(|s| s.info.clone())
             .collect();
         sessions.sort_by_key(|s| s.since);
-        let leases = db(self.store.lock().unwrap().leases(now()))?;
+        let leases = db(self.store.lock().unwrap().leases(now_ms()))?;
         let mut daemons: Vec<DaemonInfo> = self.daemons.lock().unwrap().values().cloned().collect();
         daemons.sort_by(|a, b| (&a.user, &a.machine).cmp(&(&b.user, &b.machine)));
         let private_machines = db(self.store.lock().unwrap().key_machines())?;
@@ -1613,7 +1629,7 @@ async fn sweep(hub: Arc<Hub>) {
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     loop {
         tick.tick().await;
-        hub.sweep_once(now());
+        hub.sweep_once(now_ms());
     }
 }
 
@@ -1622,7 +1638,10 @@ mod tests {
     use super::*;
 
     fn hub() -> Hub {
-        Hub::new(Store::open_memory().unwrap(), IdentityConfig::Static)
+        Hub::new(
+            Store::open_memory().unwrap(),
+            Identifier::new(IdentityConfig::Static),
+        )
     }
 
     fn p(u: &str, m: &str) -> Peer {
@@ -1662,7 +1681,7 @@ mod tests {
         )
         .unwrap();
         // Presence times out: the session's leases go with it, but the id stays bound.
-        h.sweep_once(now() + PRESENCE_TIMEOUT_MS + 1000);
+        h.sweep_once(now_ms() + PRESENCE_TIMEOUT_MS + 1000);
         assert!(h.snapshot().unwrap().leases.is_empty());
         assert!(h.snapshot().unwrap().sessions.is_empty());
         assert!(h.handle(&b, hello("s1")).is_err());
@@ -1735,7 +1754,7 @@ mod tests {
         let e = last_event(&h);
         assert!(h.visible(&e, &a));
         assert!(!h.visible(&e, &b));
-        h.sweep_once(now() + PRESENCE_TIMEOUT_MS + 1000);
+        h.sweep_once(now_ms() + PRESENCE_TIMEOUT_MS + 1000);
         // After expiry the recipient can still replay it and nobody else can.
         assert!(h.visible(&e, &a));
         assert!(!h.visible(&e, &b));
@@ -1998,7 +2017,7 @@ mod tests {
                 session: "s1".into(),
                 to,
                 id: "0".repeat(32),
-                expires: now() + 60_000,
+                expires: now_ms() + 60_000,
                 burn: true,
                 items: items
                     .iter()

@@ -177,6 +177,8 @@ impl TlsListener {
                 let Ok((tcp, peer)) = tcp.accept().await else {
                     continue;
                 };
+                // Small request/reply frames; Nagle would hold them back for an ACK.
+                let _ = tcp.set_nodelay(true);
                 if tx.is_closed() {
                     return;
                 }
